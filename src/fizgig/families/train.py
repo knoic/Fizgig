@@ -1258,6 +1258,7 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
                  metadata_title=None, metadata_author=None, metadata_description=None, metadata_license=None,
                  metadata_tags=None, metadata_trigger_phrase=None, metadata_thumbnail=None,
                  resume_state_dir=None, adaptive_lr=False, adaptive_lr_min=1e-4, adaptive_lr_max=2e-4,
+                 fast_disk_io=False,
                  max_grad_norm=1.0, ema_decay=0.0, optimizer_type=None, optimizer_args="",
                  lr_scheduler="constant", lr_warmup_steps=0, lr_scheduler_num_cycles=1, lr_scheduler_power=1.0,
                  gradient_accumulation_steps=1, compile_blocks="auto", gradient_checkpointing="auto", blocks_to_swap=0, network_type="lora", lokr_factor=8,
@@ -1578,10 +1579,13 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
         logger.info(f"[batch] {bsz} pictures a step, each from the same size bucket; a batch whose captions differ "
                     "in shape runs each shape's pictures as their own group")
     _reg_limit(group, reg_per_epoch, say=True)     # a LoRA's regularisation set: its share an epoch (--reg_per_epoch)
-    loader = _PrefetchLoader(DataLoader(
+    if fast_disk_io:
+        group.set_ram_cache(True)
+    raw_loader = DataLoader(
         group, batch_size=1, shuffle=True, num_workers=0,
         collate_fn=(lambda b: b[0]) if slider_prompts else _Collator(shared_epoch, group),
-    ))
+    )
+    loader = _PrefetchLoader(raw_loader) if fast_disk_io else raw_loader
     # Start at a smaller size: the first stage_until of the epochs draw from this dataset (its own cache folder),
     # blending into the full size over stage_blend of the run
     low_loader = None
@@ -1594,10 +1598,11 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
             logger.warning("[stages] the smaller size has no cache - this run trains at the full size throughout")
         else:
             _reg_limit(low_group, reg_per_epoch)
-            low_loader = _PrefetchLoader(DataLoader(
-                low_group, batch_size=1, shuffle=True, num_workers=0,
-                collate_fn=_Collator(shared_epoch, low_group),
-            ))
+            if fast_disk_io:
+                low_group.set_ram_cache(True)
+            raw_low_loader = DataLoader(low_group, batch_size=1, shuffle=True, num_workers=0,
+                                        collate_fn=_Collator(shared_epoch, low_group))
+            low_loader = _PrefetchLoader(raw_low_loader) if fast_disk_io else raw_low_loader
             logger.info(f"[stages] the first {float(stage_until) * 100:.0f}% of the epochs at the smaller size "
                         f"({low_group.num_train_items} items), blending into the full size over "
                         f"{float(stage_blend) * 100:.0f}% of the run")
@@ -2218,7 +2223,7 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
                   recaption_instruction=recaption_instruction,
                   recaption_instruction_detailed=recaption_instruction_detailed, captioner_path=captioner,
                   recaption_task=recaption_task, recaption_task_detailed=recaption_task_detailed,
-                  recaption_revise=recaption_revise)
+                  recaption_revise=recaption_revise, flush_every=(20 if fast_disk_io else 1))
     # Gradient accumulation (Krea 2's rule): N micro-batches average into one update - each loss is divided by N, the
     # optimizer steps every N and at every epoch end (a partial group is flushed), so updates per epoch are
     # ceil(steps / N) and the schedule runs in those updates. Sliders already backpropagate two poles per step: 1.
@@ -3631,6 +3636,8 @@ def setup_parser():
     p.add_argument("--speed_lora_strength", type=float, default=None,
                    help="the preview speed LoRA's strength (default: the family's recommended value)")
     p.add_argument("--log_per_image_loss", action="store_true", help="detect problem images (Problem Images window)")
+    p.add_argument("--fast_disk_io", action="store_true",
+                   help="experimental: RAM-cache dataset caches, prefetch batches, and batch loss-log flushes")
     p.add_argument("--training_maps", action="store_true",
                    help="training maps: where a few fixed pictures are still wrong and where the LoRA acts, each epoch")
     p.add_argument("--training_maps_images", type=int, default=3, help="how many pictures the training maps follow")
@@ -3841,6 +3848,7 @@ def main():
         a.family, a.dit, a.dataset_config, a.output_dir, a.output_name, precision=a.precision,
         blocks_to_swap=a.blocks_to_swap, send_only_swap=a.send_only_swap, speed_lora_strength=a.speed_lora_strength, network_type=a.network_type, lokr_factor=a.lokr_factor,
         log_per_image_loss=a.log_per_image_loss, per_image_lr=a.per_image_lr, auto_recaption=a.auto_recaption,
+        fast_disk_io=a.fast_disk_io,
         training_maps=a.training_maps, training_maps_images=a.training_maps_images,
         warmup_look_outliers=a.warmup_look_outliers, trigger_word=a.trigger_word, trigger_position=a.trigger_position,
         recaption_triggers=a.recaption_triggers,

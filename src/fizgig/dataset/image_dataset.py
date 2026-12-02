@@ -531,20 +531,22 @@ def _available_ram_bytes() -> Optional[int]:
 
 
 class _FileTensorCache:
-    """Thread-safe bounded RAM cache for per-item .safetensors dicts."""
+    """Thread-safe bounded RAM cache for per-item .safetensors dicts (opt-in via set_enabled or FIZGIG_RAM_CACHE_MB)."""
 
-    def __init__(self):
+    def __init__(self, enabled: bool = False):
         self._lock = threading.Lock()
         self._entries: dict[str, dict[str, torch.Tensor]] = {}
         self._sizes: dict[str, int] = {}
         self._total_bytes = 0
         self._budget_logged = False
+        self._enabled = bool(enabled)
         env = os.environ.get("FIZGIG_RAM_CACHE_MB", "").strip()
         if env:
             try:
                 mb = max(0, int(env))
                 self._max_bytes: Optional[int] = mb * 1024 * 1024
                 self._auto = False
+                self._enabled = mb > 0
             except ValueError:
                 self._max_bytes = None
                 self._auto = True
@@ -552,6 +554,13 @@ class _FileTensorCache:
             self._max_bytes = None
             self._auto = True
         _ACTIVE_RAM_CACHES.add(self)
+
+    def set_enabled(self, enabled: bool) -> None:
+        env = os.environ.get("FIZGIG_RAM_CACHE_MB", "").strip()
+        if env == "0":
+            self._enabled = False
+            return
+        self._enabled = bool(enabled)
 
     def _can_store(self, nbytes: int) -> bool:
         if self._max_bytes is not None:
@@ -564,7 +573,7 @@ class _FileTensorCache:
         return avail - nbytes >= _MIN_FREE_RAM_BYTES
 
     def get(self, path: str, loader=load_file) -> dict[str, torch.Tensor]:
-        if self._max_bytes == 0:
+        if not self._enabled or self._max_bytes == 0:
             return loader(path)
         key = os.path.normpath(path)
         with self._lock:
@@ -1796,3 +1805,8 @@ class DatasetGroup(torch.utils.data.ConcatDataset):
     def set_max_train_steps(self, max_train_steps: int):
         for ds in self.datasets:
             ds.set_max_train_steps(max_train_steps)
+
+    def set_ram_cache(self, enabled: bool):
+        for ds in self.datasets:
+            if getattr(ds, "batch_manager", None) is not None:
+                ds.batch_manager._ram_cache.set_enabled(enabled)

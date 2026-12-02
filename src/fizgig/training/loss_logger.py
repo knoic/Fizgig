@@ -69,9 +69,10 @@ def is_enabled() -> bool:
 class PerImageLossLogger:
     """Append-only per-image loss recorder. No-op unless the env flag is set (or force=True)."""
 
-    def __init__(self, output_dir: str, ema_beta: float = 0.9, force: bool = False):
+    def __init__(self, output_dir: str, ema_beta: float = 0.9, force: bool = False, flush_every: int = 1):
         self.enabled = force or is_enabled()
         self.ema_beta = ema_beta
+        self.flush_every = max(1, int(flush_every))
         self._f = None
         self._buf: list[str] = []
         self._ema: dict[str, float] = {}          # item_key -> EMA of raw loss
@@ -124,7 +125,7 @@ class PerImageLossLogger:
                 "batch": len(keys),                   # >1 => batch-mean, not true per-image
             }
             self._buf.append(json.dumps(rec) + "\n")
-            if len(self._buf) >= _FLUSH_EVERY:
+            if len(self._buf) >= self.flush_every:
                 self.flush()
             self.n_records += 1
         except Exception as e:
@@ -197,7 +198,8 @@ class PerImageLossWatch:
                  exhausted_mult: float = 0.6, exhaust_drop_frac: float = 0.3, exhaust_on: int = 2,
                  stuck_floor: float = 0.25, escalate_every: int = 2,
                  dataset_dir: str = None, caption_ext: str = ".txt", healthy_min: int = 3,
-                 plateau_patience: int = 2, plateau_min_epochs: int = 8, family: str = "", folders=None):
+                 plateau_patience: int = 2, plateau_min_epochs: int = 8, family: str = "", folders=None,
+                 flush_every: int = 1):
         self.apply_lr = apply_lr
         self.warmup_epochs = warmup_epochs
         self.window = window
@@ -324,7 +326,7 @@ class PerImageLossWatch:
 
         # The JSONL logger stays the offline source of truth; force it on when the detection
         # toggle asks for it (env var still works on its own).
-        self._jsonl = PerImageLossLogger(output_dir, force=write_jsonl)
+        self._jsonl = PerImageLossLogger(output_dir, force=write_jsonl, flush_every=flush_every)
 
     # ---- persistent exclusions -------------------------------------------------
 

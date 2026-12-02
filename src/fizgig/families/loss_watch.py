@@ -102,7 +102,8 @@ class Watch:
     def __init__(self, output_dir, group, user_config, driver, *, log=False, per_image_lr=False, auto_recaption=False,
                  warmup_look=False, resume=False, start_epoch=0, te_path=None, trigger_word=None,
                  trigger_position="start", recaption_triggers=None, recaption_instruction=None, recaption_instruction_detailed=None,
-                 captioner_path=None, recaption_task=None, recaption_task_detailed=None, recaption_revise=False):
+                 captioner_path=None, recaption_task=None, recaption_task_detailed=None, recaption_revise=False,
+                 flush_every=1):
         from fizgig.training.loss_logger import PerImageLossWatch, is_enabled as env_on
         self.output_dir, self.group, self.driver, self.te_path = output_dir, group, driver, te_path
         # Several captions per picture (#300): a fixed caption's every line is encoded, and auto-recaption swaps line 1
@@ -148,7 +149,8 @@ class Watch:
                         f"(Captions tab instructions)")
         self.watch = PerImageLossWatch(output_dir, apply_lr=per_image_lr, write_jsonl=True,
                                        dataset_dir=self.image_dir, caption_ext=self.caption_ext,
-                                       family=self.driver.description.key, folders=self.folders)
+                                       family=self.driver.description.key, folders=self.folders,
+                                       flush_every=flush_every)
         keys = set(_items(group))
         self.watch.preflight(keys)
         logger.info(f"[loss-watch] per-image loss watch ON (per_image_lr={per_image_lr})")
