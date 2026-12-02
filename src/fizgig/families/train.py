@@ -20,10 +20,12 @@ import json
 import logging
 import math
 import os
+import queue
 import random
 import re
 import shutil
 import sys
+import threading
 import time
 import uuid
 from multiprocessing import Value
@@ -69,6 +71,71 @@ class _Collator:
         ds = wi.dataset if wi is not None else self.dataset
         ds.set_current_epoch(self.shared_epoch.value)
         return examples[0]
+
+
+class _PrefetchLoader:
+    """Overlap disk/RAM batch loading with GPU compute on a single background thread."""
+
+    _DONE = object()
+    _ERR = object()
+
+    def __init__(self, loader, buffer_size=4):
+        self.loader = loader
+        self.buffer_size = max(0, int(buffer_size))
+
+    def __len__(self):
+        return len(self.loader)
+
+    def __iter__(self):
+        if self.buffer_size <= 0 or os.environ.get("FIZGIG_PREFETCH", "").strip() == "0":
+            yield from self.loader
+            return
+        q = queue.Queue(maxsize=self.buffer_size)
+        stop = threading.Event()
+
+        def _worker():
+            try:
+                for item in self.loader:
+                    while not stop.is_set():
+                        try:
+                            q.put((None, item), timeout=0.1)
+                            break
+                        except queue.Full:
+                            continue
+                    if stop.is_set():
+                        return
+                while not stop.is_set():
+                    try:
+                        q.put((self._DONE, None), timeout=0.1)
+                        return
+                    except queue.Full:
+                        continue
+            except BaseException as e:
+                while not stop.is_set():
+                    try:
+                        q.put((self._ERR, e), timeout=0.1)
+                        return
+                    except queue.Full:
+                        continue
+
+        t = threading.Thread(target=_worker, daemon=True, name="fizgig-prefetch")
+        t.start()
+        try:
+            while True:
+                kind, payload = q.get()
+                if kind is self._DONE:
+                    break
+                if kind is self._ERR:
+                    raise payload
+                yield payload
+        finally:
+            stop.set()
+            while not q.empty():
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+            t.join(timeout=1.0)
 
 
 def _step_scheduler(optimizer, kind, warmup, total, cycles=1, power=1.0):
@@ -1511,8 +1578,10 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
         logger.info(f"[batch] {bsz} pictures a step, each from the same size bucket; a batch whose captions differ "
                     "in shape runs each shape's pictures as their own group")
     _reg_limit(group, reg_per_epoch, say=True)     # a LoRA's regularisation set: its share an epoch (--reg_per_epoch)
-    loader = DataLoader(group, batch_size=1, shuffle=True, num_workers=0,
-                        collate_fn=(lambda b: b[0]) if slider_prompts else _Collator(shared_epoch, group))
+    loader = _PrefetchLoader(DataLoader(
+        group, batch_size=1, shuffle=True, num_workers=0,
+        collate_fn=(lambda b: b[0]) if slider_prompts else _Collator(shared_epoch, group),
+    ))
     # Start at a smaller size: the first stage_until of the epochs draw from this dataset (its own cache folder),
     # blending into the full size over stage_blend of the run
     low_loader = None
@@ -1525,8 +1594,10 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
             logger.warning("[stages] the smaller size has no cache - this run trains at the full size throughout")
         else:
             _reg_limit(low_group, reg_per_epoch)
-            low_loader = DataLoader(low_group, batch_size=1, shuffle=True, num_workers=0,
-                                    collate_fn=_Collator(shared_epoch, low_group))
+            low_loader = _PrefetchLoader(DataLoader(
+                low_group, batch_size=1, shuffle=True, num_workers=0,
+                collate_fn=_Collator(shared_epoch, low_group),
+            ))
             logger.info(f"[stages] the first {float(stage_until) * 100:.0f}% of the epochs at the smaller size "
                         f"({low_group.num_train_items} items), blending into the full size over "
                         f"{float(stage_blend) * 100:.0f}% of the run")

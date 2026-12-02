@@ -5,12 +5,15 @@ assembly.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import glob
 from importlib.util import find_spec
 import math
 import os
 import random
+import threading
 import time
+import weakref
 from typing import Any, Optional, Sequence, Tuple, Union, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -488,6 +491,118 @@ def side_by_side(key) -> bool:
     return str(key).rsplit(":", 1)[-1].startswith(SIDE_BY_SIDE)
 
 
+_ACTIVE_RAM_CACHES: "weakref.WeakSet[_FileTensorCache]" = weakref.WeakSet()
+_MIN_FREE_RAM_BYTES = 4 * 1024 ** 3
+
+
+def _available_ram_bytes() -> Optional[int]:
+    """Current available physical RAM in bytes, or None if unavailable."""
+    if os.name == "nt":
+        try:
+            class _MEMSTAT(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_uint32),
+                    ("dwMemoryLoad", ctypes.c_uint32),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+            st = _MEMSTAT()
+            st.dwLength = ctypes.sizeof(_MEMSTAT)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return int(st.ullAvailPhys)
+        except Exception:
+            return None
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    try:
+        return int(os.sysconf("SC_AVPHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
+    except Exception:
+        return None
+
+
+class _FileTensorCache:
+    """Thread-safe bounded RAM cache for per-item .safetensors dicts."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._entries: dict[str, dict[str, torch.Tensor]] = {}
+        self._sizes: dict[str, int] = {}
+        self._total_bytes = 0
+        self._budget_logged = False
+        env = os.environ.get("FIZGIG_RAM_CACHE_MB", "").strip()
+        if env:
+            try:
+                mb = max(0, int(env))
+                self._max_bytes: Optional[int] = mb * 1024 * 1024
+                self._auto = False
+            except ValueError:
+                self._max_bytes = None
+                self._auto = True
+        else:
+            self._max_bytes = None
+            self._auto = True
+        _ACTIVE_RAM_CACHES.add(self)
+
+    def _can_store(self, nbytes: int) -> bool:
+        if self._max_bytes is not None:
+            return self._total_bytes + nbytes <= self._max_bytes
+        if not self._auto:
+            return False
+        avail = _available_ram_bytes()
+        if avail is None:
+            return self._total_bytes + nbytes <= 4 * 1024 ** 3
+        return avail - nbytes >= _MIN_FREE_RAM_BYTES
+
+    def get(self, path: str, loader=load_file) -> dict[str, torch.Tensor]:
+        if self._max_bytes == 0:
+            return loader(path)
+        key = os.path.normpath(path)
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None:
+                return cached
+        sd = loader(path)
+        nbytes = sum(t.numel() * t.element_size() for t in sd.values() if torch.is_tensor(t))
+        with self._lock:
+            if key not in self._entries:
+                if self._can_store(nbytes):
+                    self._entries[key] = sd
+                    self._sizes[key] = nbytes
+                    self._total_bytes += nbytes
+                elif not self._budget_logged:
+                    self._budget_logged = True
+                    logger.info(
+                        f"[dataset] RAM cache reached memory headroom ({self._total_bytes / 1024 ** 2:.0f} MB cached); "
+                        "remaining items will stream from disk"
+                    )
+        return sd
+
+    def invalidate(self, path: str) -> None:
+        key = os.path.normpath(path)
+        with self._lock:
+            if key in self._entries:
+                del self._entries[key]
+                self._total_bytes -= self._sizes.pop(key, 0)
+
+
+def invalidate_ram_cache(path: str) -> None:
+    """Drop a cached .safetensors entry from all active dataset RAM caches (e.g. after caption re-encode)."""
+    if not path:
+        return
+    for cache_obj in list(_ACTIVE_RAM_CACHES):
+        cache_obj.invalidate(path)
+
+
 class BucketBatchManager:
     """Manages batched iteration over bucketed items, loading cached tensors."""
 
@@ -506,6 +621,7 @@ class BucketBatchManager:
         self.timestep_pool: Optional[list[list[float]]] = None
 
         self.quota: Optional[dict] = None   # limit(): items a bucket gives each epoch (None = all of them)
+        self._ram_cache = _FileTensorCache()
         # Each step: (bucket, first item, end) in the bucket's shuffled list.
         self.bucket_batch_indices: list[Tuple[Tuple[int, int], int, int]] = self._indices(
             {r: len(self.buckets[r]) for r in self.bucket_resos})
@@ -615,13 +731,16 @@ class BucketBatchManager:
         batch_tensor_data: dict[str, list[torch.Tensor]] = {}
 
         for item_info in bucket[start:end]:
-            sd_latent = load_file(item_info.latent_cache_path)
+            sd_latent = self._ram_cache.get(item_info.latent_cache_path)
             # Several captions per picture: one of its lines at random, a fresh pick every time it comes round. Looked up
             # each time, so a caption fixed mid-run (more or fewer lines) is followed from the next step
             _alts = (text_cache_alts(item_info.text_encoder_output_cache_path)
                      if getattr(item_info, "multi_caption", False) else None)
-            sd_te = compact_text.load(random.choice([item_info.text_encoder_output_cache_path] + _alts) if _alts
-                              else item_info.text_encoder_output_cache_path)
+            sd_te = self._ram_cache.get(
+                random.choice([item_info.text_encoder_output_cache_path] + _alts) if _alts
+                else item_info.text_encoder_output_cache_path,
+                loader=compact_text.load,
+            )
             if getattr(item_info, "still_only", False):
                 # the clip's still item: the cached sharpest-face frame when the cache pass
                 # made one, else frame 0 sliced from the clip latent [C, T, H, W] -> [C, H, W]
@@ -650,7 +769,7 @@ class BucketBatchManager:
                 _stem, _ext = os.path.splitext(_ref_te)
                 _slots = [i for i in range(8) if os.path.exists(f"{_stem}ref{i}{_ext}")]
                 if _slots:
-                    _sd_ref = load_file(f"{_stem}ref{random.choice(_slots)}{_ext}")
+                    _sd_ref = self._ram_cache.get(f"{_stem}ref{random.choice(_slots)}{_ext}")
                     sd["ref_hidden_states"] = _sd_ref["hidden_states"]
                     sd["ref_token_tags"] = _sd_ref["token_tags"]
                     sd["ref_latent"] = _sd_ref["ref_latent"]

@@ -53,6 +53,7 @@ def _atomic_replace(tmp: str, dst: str, retries: int = 3, delay: float = 0.05) -
     return False
 
 _ENV_FLAG = "FIZGIG_PERIMAGE_LOSS_LOG"
+_FLUSH_EVERY = 20
 _N_BUCKETS = 40  # timestep buckets over [0, 1] for the running-mean normalization. Finer buckets
                  # shrink the within-bucket loss spread that dominates per-sample residual noise —
                  # at 20 buckets that spread produced autocorrelated spurious improve-passes that
@@ -72,6 +73,7 @@ class PerImageLossLogger:
         self.enabled = force or is_enabled()
         self.ema_beta = ema_beta
         self._f = None
+        self._buf: list[str] = []
         self._ema: dict[str, float] = {}          # item_key -> EMA of raw loss
         self._bucket_sum = [0.0] * _N_BUCKETS     # running loss sum per timestep bucket
         self._bucket_cnt = [0] * _N_BUCKETS
@@ -121,13 +123,24 @@ class PerImageLossLogger:
                 "ema": round(ema, 6),                 # per-image EMA of raw loss
                 "batch": len(keys),                   # >1 => batch-mean, not true per-image
             }
-            self._f.write(json.dumps(rec) + "\n")
-            self._f.flush()
+            self._buf.append(json.dumps(rec) + "\n")
+            if len(self._buf) >= _FLUSH_EVERY:
+                self.flush()
             self.n_records += 1
         except Exception as e:
             logger.warning(f"[loss-log] record failed ({e})")
 
+    def flush(self) -> None:
+        if self._f is not None and self._buf:
+            try:
+                self._f.writelines(self._buf)
+                self._f.flush()
+            except Exception:
+                pass
+            self._buf = []
+
     def close(self) -> None:
+        self.flush()
         if self._f is not None:
             try:
                 self._f.close()
@@ -507,6 +520,7 @@ class PerImageLossWatch:
 
     def epoch_boundary(self, epoch: int) -> dict:
         """Reclassify every image and refresh multipliers. Returns {key: verdict} (empty pre-warmup)."""
+        self._jsonl.flush()
         try:
             if not self._records or len(self._epochs_seen) < self.warmup_epochs:
                 return {}

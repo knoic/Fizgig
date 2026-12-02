@@ -27,7 +27,7 @@ from safetensors.torch import save_file  # noqa: E402
 
 from fizgig.dataset.config import (BlueprintGenerator, ConfigSanitizer,  # noqa: E402
                                    generate_dataset_group_by_blueprint, load_user_config)
-from fizgig.dataset.image_dataset import dtype_to_str, source_stamp  # noqa: E402
+from fizgig.dataset.image_dataset import dtype_to_str, invalidate_ram_cache, source_stamp  # noqa: E402
 from fizgig.families.registry import get  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -87,6 +87,7 @@ def save_cond(desc, item, cond, refs=""):
     from fizgig.dataset import compact_text      # Krea 2: only the real tokens on disk (the padding is never read)
     compact_text.save({f"cond__{k}": _clean(v, k, item.item_key) for k, v in cond.items()},
                       item.text_encoder_output_cache_path, md, getattr(desc, "text_cache_trim", False))
+    invalidate_ram_cache(item.text_encoder_output_cache_path)
 
 
 def save_cond_file(desc, path, caption, cond, key=""):
@@ -97,6 +98,7 @@ def save_cond_file(desc, path, caption, cond, key=""):
     from fizgig.dataset import compact_text
     compact_text.save({f"cond__{k}": _clean(v, k, key) for k, v in cond.items()}, path, md,
                       getattr(desc, "text_cache_trim", False))
+    invalidate_ram_cache(path)
 
 
 def cond_file_matches(path, caption):

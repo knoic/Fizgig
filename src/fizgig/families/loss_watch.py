@@ -317,7 +317,8 @@ class Watch:
             te = self.driver.load_text_encoder(self.te_path, device)
             try:
                 desc = self.driver.description
-                from fizgig.dataset.image_dataset import caption_lines, text_cache_alt_path, text_cache_alts
+                from fizgig.dataset.image_dataset import (caption_lines, invalidate_ram_cache, text_cache_alt_path,
+                                                        text_cache_alts)
                 jobs = []          # (item, None for its own cache or the line's path, text): one per caption line
                 for _k, item, cap, _a in todo:
                     lines = (caption_lines(cap) or [cap]) if self.multi_caption else [cap]
@@ -329,6 +330,7 @@ class Watch:
                         if alt is None:
                             item.caption = text
                             self.driver.save_text_cache(item, cond)   # the loader reads this file every step
+                            invalidate_ram_cache(item.text_encoder_output_cache_path)
                         else:
                             cache.save_cond_file(desc, alt, text, cond, item.item_key)
                 if self.multi_caption:     # a caption that lost lines: its old lines' caches go, or they'd still train
