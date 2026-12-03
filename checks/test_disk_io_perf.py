@@ -139,7 +139,7 @@ class TestDiskIOPerf(unittest.TestCase):
         self.assertTrue(exp[0]["collapsed"])
         self.assertEqual(
             [r["key"] for r in exp[0]["rows"]],
-            ["NATIVE_GQA", "FUSE_BLOCK_PROJECTIONS", "UNCHECKPOINT_BLOCKS", "FAST_DISK_IO"],
+            ["NATIVE_GQA", "FUSE_BLOCK_PROJECTIONS", "UNCHECKPOINT_BLOCKS", "SWAP_RING_SIZE", "FAST_DISK_IO"],
         )
 
         base_inputs = {

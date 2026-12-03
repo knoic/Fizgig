@@ -111,7 +111,7 @@ DEFAULTS = {
     "FAMILY_FT_FUSED": True, "FAMILY_FT_REG_DIR": "", "FAMILY_FT_REG_MULT": "0.2",
     "FAMILY_REG_ON": False, "FAMILY_REG_DIR": "", "FAMILY_REG_MULT": "1.0", "FAMILY_REG_USE": REG_MATCH,
     "DATASET_MEGAPIXELS": "0.25", "DATASET_CAPTION_EXT": ".txt", "ENABLE_BUCKET": True, "BUCKET_NO_UPSCALE": True,
-    "ENABLE_CACHE": True, "FAST_DISK_IO": False, "UNCHECKPOINT_BLOCKS": "Off", "FUSE_BLOCK_PROJECTIONS": False, "NATIVE_GQA": False, "MASKED_TRAINING": False, "MASK_FLOOR": "0.1 (recommended)", "MASK_PRIOR": "Off", "FACE_BOOST": False, "FACE_BOOST_AREA": "Face and hair",
+    "ENABLE_CACHE": True, "FAST_DISK_IO": False, "UNCHECKPOINT_BLOCKS": "Off", "SWAP_RING_SIZE": "2 (default)", "FUSE_BLOCK_PROJECTIONS": False, "NATIVE_GQA": False, "MASKED_TRAINING": False, "MASK_FLOOR": "0.1 (recommended)", "MASK_PRIOR": "Off", "FACE_BOOST": False, "FACE_BOOST_AREA": "Face and hair",
     "METADATA_TITLE": "", "METADATA_AUTHOR": "", "METADATA_DESCRIPTION": "", "METADATA_LICENSE": "",
     "METADATA_TAGS": "", "METADATA_TRIGGER_PHRASE": "", "METADATA_THUMBNAIL": "",
     "SAMPLE_ENABLED": True, "SAMPLE_PROMPT": "A high quality photo", "SAMPLE_SEED": "1234",
@@ -752,6 +752,11 @@ def form(desc):
              "with a safety margin against Windows Shared GPU Memory spill; works with Faster block swap (send-only).",
              ["Off", "Auto (fit free VRAM)", "2 blocks", "4 blocks", "6 blocks", "8 blocks", "12 blocks", "16 blocks"],
              default="Off"),
+        _row("SWAP_RING_SIZE", "Block swap ring size (experimental)", "combo",
+             "GPU ring buffer slots for Faster block swap (send-only). Default 2 prefetches 1 block ahead; 3 "
+             "prefetches 2 blocks ahead (+0.87 GB VRAM on Krea 2 bf16) to prevent forward compute stalls.",
+             ["2 (default)", "3", "4"],
+             default="2 (default)"),
         _row("FAST_DISK_IO", "RAM cache & prefetch for dataset (experimental)", "check",
              "Keeps cached latents and text embeddings in system RAM (leaving at least 4 GB free), prefetches "
              "batches in a background thread, and flushes per-image loss logs every 20 steps. Cuts disk "
@@ -1877,6 +1882,7 @@ def inputs(desc, values, *, models, python, repo_dir, image_folder, cache_root, 
         enable_bucket=b("ENABLE_BUCKET"), no_upscale=b("BUCKET_NO_UPSCALE"), cache_root=cache_root,
         blocks_swap=s("BLOCKS_SWAP"), enable_cache=b("ENABLE_CACHE"), resuming=bool(s("RESUME_TRAINING")),
         fast_disk_io=b("FAST_DISK_IO"), uncheckpoint_blocks=s("UNCHECKPOINT_BLOCKS"),
+        block_swap_ring_size=s("SWAP_RING_SIZE"),
         fuse_block_projections=b("FUSE_BLOCK_PROJECTIONS"), native_gqa=b("NATIVE_GQA"),
         send_only_swap=bool(send_only_swap),
         loss_watch={"detect": b("KREA2_LOSS_WATCH") and desc.loss_watch,
