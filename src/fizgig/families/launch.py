@@ -1285,6 +1285,8 @@ def train_command(desc, inputs, plan):
         cmd += ["--training_maps"]
     if st.get("fast_disk_io"):
         cmd += ["--fast_disk_io"]
+    if st.get("fuse_block_projections"):
+        cmd += ["--fuse_block_projections"]
     _ucb = _s(st.get("uncheckpoint_blocks")).lower()
     if _ucb and not _ucb.startswith("off") and _ucb != "0":
         if _ucb.startswith("auto"):

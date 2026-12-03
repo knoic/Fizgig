@@ -844,6 +844,7 @@ class LoRAStreamOffloader:
     ):
         self.block_type = block_type
         self._blocks = blocks
+        self._raw_blocks = list(blocks)
         self.num_blocks = num_blocks  # N
         self.blocks_to_swap = blocks_to_swap  # requested S
         self.device = device
@@ -893,6 +894,9 @@ class LoRAStreamOffloader:
         self.in_slot = [None] * self.B  # slot -> block_idx currently bound to this slot (or None)
         self.free_event = [None] * self.B  # slot -> cuda.Event recording when compute finished using the slot
         self._module_cache = {}  # block_idx -> [modules with swap weights]
+        self._fused_specs = {}  # "attn" / "mlp" -> (byte_start, byte_end, dtype, shape)
+        self._ring_fused = None
+        self._cpu_fused = {}
 
         self._wait_ctx = "fwd"  # context tag for wait/load timing ("fwd" while in the forward loop, "bwd" in hooks)
         if self.debug:
@@ -932,6 +936,87 @@ class LoRAStreamOffloader:
     def _bind(self, block_idx: int, params: list[nn.Parameter]):
         for m, p in zip(self._modules(block_idx), params):
             m.weight = p
+        if self._fused_specs:
+            raw = self._raw_blocks[block_idx]
+            fmap = None
+            if self.ring_param is not None:
+                for slot, rp in enumerate(self.ring_param):
+                    if params is rp:
+                        fmap = self._ring_fused[slot]
+                        break
+            if fmap is None:
+                fmap = self._cpu_fused.get(block_idx)
+            if fmap is not None:
+                if "attn" in fmap:
+                    raw.attn._fused_qkvg_weight = fmap["attn"]
+                if "mlp" in fmap:
+                    raw.mlp._fused_gu_weight = fmap["mlp"]
+
+    def enable_fused_projections(self, blocks: list[nn.Module]) -> int:
+        """Bind zero-copy contiguous views for (wq, wk, wv, gate) and (mlp.gate, mlp.up) into ring_flat / cpu_flat."""
+        count = 0
+        for i in range(self.num_blocks):
+            if not self.is_stream[i]:
+                raw = self._raw_blocks[i]
+                if hasattr(raw, "attn") and raw.attn.enable_fused_projections():
+                    count += 1
+                if hasattr(raw, "mlp") and raw.mlp.enable_fused_projections():
+                    count += 1
+        if self.S == 0 or self._layout is None or self.ring_flat is None:
+            return count
+
+        b0_idx = self.stream_idx[0]
+        b0 = self._raw_blocks[b0_idx]
+        mods0 = self._modules(b0_idx)
+        offsets, _ = self._layout
+        tmpl = [p.data for p in self.cpu_master[b0_idx]]
+
+        def _span_spec(group_mods):
+            unwrapped = [m.base if hasattr(m, "base") and hasattr(m, "apply_adapters") else m for m in group_mods]
+            try:
+                idxs = [mods0.index(u) for u in unwrapped]
+            except ValueError:
+                return None
+            if idxs != list(range(idxs[0], idxs[0] + len(idxs))):
+                return None
+            for a, b in zip(idxs, idxs[1:]):
+                if offsets[b] != offsets[a] + tmpl[a].numel() * tmpl[a].element_size():
+                    return None
+            start = offsets[idxs[0]]
+            end = offsets[idxs[-1]] + tmpl[idxs[-1]].numel() * tmpl[idxs[-1]].element_size()
+            shape = (sum(tmpl[k].shape[0] for k in idxs), tmpl[idxs[0]].shape[1])
+            return start, end, tmpl[idxs[0]].dtype, shape
+
+        specs = {}
+        if hasattr(b0, "attn"):
+            sp = _span_spec((b0.attn.wq, b0.attn.wk, b0.attn.wv, b0.attn.gate))
+            if sp is not None:
+                specs["attn"] = sp
+        if hasattr(b0, "mlp"):
+            sp = _span_spec((b0.mlp.gate, b0.mlp.up))
+            if sp is not None:
+                specs["mlp"] = sp
+        if not specs:
+            return count
+
+        def _make_views(flat: torch.Tensor):
+            return {k: flat[s:e].view(dt).view(sh) for k, (s, e, dt, sh) in specs.items()}
+
+        self._ring_fused = [_make_views(flat) for flat in self.ring_flat]
+        self._cpu_fused = {i: _make_views(flat) for i, flat in self.cpu_flat.items()}
+        active_specs = set()
+        for i in self.stream_idx:
+            raw = self._raw_blocks[i]
+            slot = next((s for s, bi in enumerate(self.in_slot) if bi == i), None)
+            fmap = self._ring_fused[slot] if slot is not None else self._cpu_fused[i]
+            if "attn" in fmap and raw.attn.enable_fused_projections(external_weight=fmap["attn"]):
+                count += 1
+                active_specs.add("attn")
+            if "mlp" in fmap and raw.mlp.enable_fused_projections(external_weight=fmap["mlp"]):
+                count += 1
+                active_specs.add("mlp")
+        self._fused_specs = {k: v for k, v in specs.items() if k in active_specs}
+        return count
 
     @staticmethod
     def _compute_layout(weights: list[torch.Tensor]) -> tuple[list[int], int]:

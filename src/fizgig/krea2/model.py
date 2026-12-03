@@ -156,6 +156,39 @@ class RMSNorm(torch.nn.Module):
         return t.to(dtype)
 
 
+def _unwrap_linear(m: torch.nn.Module) -> torch.nn.Module:
+    return m.base if hasattr(m, "base") and hasattr(m, "apply_adapters") else m
+
+
+def _can_fuse_linears(mods) -> bool:
+    bases = [_unwrap_linear(m) for m in mods]
+    if not bases or not all(isinstance(b, torch.nn.Linear) and getattr(b, "weight", None) is not None for b in bases):
+        return False
+    w0 = bases[0].weight
+    if w0.requires_grad or w0.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return False
+    has_bias = bases[0].bias is not None
+    for b in bases:
+        if (b.weight.requires_grad or b.weight.dtype != w0.dtype or b.weight.device != w0.device
+                or b.in_features != bases[0].in_features or (b.bias is not None) != has_bias
+                or getattr(b, "_is_int8", False) or getattr(b, "_is_nf4", False) or hasattr(b, "scale_weight")):
+            return False
+    return True
+
+
+def _pack_resident_linears(mods) -> tuple[Tensor, Tensor | None]:
+    """Pack frozen base Linears into one contiguous tensor and repoint their .weight views (0 extra memory)."""
+    bases = [_unwrap_linear(m) for m in mods]
+    cat_w = torch.cat([b.weight.data for b in bases], dim=0).contiguous()
+    off = 0
+    for b in bases:
+        rows = b.out_features
+        b.weight.data = cat_w[off : off + rows]
+        off += rows
+    cat_b = torch.cat([b.bias.data for b in bases], dim=0).contiguous() if bases[0].bias is not None else None
+    return cat_w, cat_b
+
+
 class SwiGLU(torch.nn.Module):
     def __init__(self, features: int, multiplier: int, bias: bool = False, multiple: int = 128):
         super().__init__()
@@ -166,8 +199,31 @@ class SwiGLU(torch.nn.Module):
         self.gate = torch.nn.Linear(features, mlpdim, bias=bias)
         self.up = torch.nn.Linear(features, mlpdim, bias=bias)
         self.down = torch.nn.Linear(mlpdim, features, bias=bias)
+        self.register_buffer("_fused_gu_weight", None, persistent=False)
+        self.register_buffer("_fused_gu_bias", None, persistent=False)
+
+    def enable_fused_projections(self, external_weight: Tensor | None = None) -> bool:
+        if not _can_fuse_linears((self.gate, self.up)):
+            return False
+        if external_weight is not None:
+            self._fused_gu_weight = external_weight
+            b0 = _unwrap_linear(self.gate)
+            b1 = _unwrap_linear(self.up)
+            self._fused_gu_bias = torch.cat([b0.bias.data, b1.bias.data], dim=0) if b0.bias is not None else None
+        else:
+            cat_w, cat_b = _pack_resident_linears((self.gate, self.up))
+            self._fused_gu_weight = cat_w
+            self._fused_gu_bias = cat_b
+        return True
 
     def forward(self, x: Tensor) -> Tensor:
+        if self._fused_gu_weight is not None:
+            g, u = F.linear(x, self._fused_gu_weight, self._fused_gu_bias).chunk(2, dim=-1)
+            if hasattr(self.gate, "apply_adapters"):
+                g = self.gate.apply_adapters(x, g)
+            if hasattr(self.up, "apply_adapters"):
+                u = self.up.apply_adapters(x, u)
+            return self.down(F.silu(g) * u)
         return self.down(F.silu(self.gate(x)) * self.up(x))
 
 
@@ -184,9 +240,44 @@ class Attention(torch.nn.Module):
         self.gate = torch.nn.Linear(dim, dim, bias=bias)
         self.qknorm = QKNorm(self.headdim)
         self.wo = torch.nn.Linear(dim, dim, bias=bias)
+        self._qkvg_sizes = (
+            self.headdim * self.heads,
+            self.headdim * self.kvheads,
+            self.headdim * self.kvheads,
+            dim,
+        )
+        self.register_buffer("_fused_qkvg_weight", None, persistent=False)
+        self.register_buffer("_fused_qkvg_bias", None, persistent=False)
+
+    def enable_fused_projections(self, external_weight: Tensor | None = None) -> bool:
+        mods = (self.wq, self.wk, self.wv, self.gate)
+        if not _can_fuse_linears(mods):
+            return False
+        if external_weight is not None:
+            self._fused_qkvg_weight = external_weight
+            bases = [_unwrap_linear(m) for m in mods]
+            self._fused_qkvg_bias = (
+                torch.cat([b.bias.data for b in bases], dim=0) if bases[0].bias is not None else None
+            )
+        else:
+            cat_w, cat_b = _pack_resident_linears(mods)
+            self._fused_qkvg_weight = cat_w
+            self._fused_qkvg_bias = cat_b
+        return True
 
     def forward(self, qkv: Tensor, freqs: Tensor | None = None, attn_params: AttentionParams | None = None) -> Tensor:
-        q, k, v, gate = self.wq(qkv), self.wk(qkv), self.wv(qkv), self.gate(qkv)
+        if self._fused_qkvg_weight is not None:
+            q, k, v, gate = F.linear(qkv, self._fused_qkvg_weight, self._fused_qkvg_bias).split(self._qkvg_sizes, dim=-1)
+            if hasattr(self.wq, "apply_adapters"):
+                q = self.wq.apply_adapters(qkv, q)
+            if hasattr(self.wk, "apply_adapters"):
+                k = self.wk.apply_adapters(qkv, k)
+            if hasattr(self.wv, "apply_adapters"):
+                v = self.wv.apply_adapters(qkv, v)
+            if hasattr(self.gate, "apply_adapters"):
+                gate = self.gate.apply_adapters(qkv, gate)
+        else:
+            q, k, v, gate = self.wq(qkv), self.wk(qkv), self.wv(qkv), self.gate(qkv)
 
         # QKNorm + RoPE run in [B, H, L, D] (K2-native layout) to preserve the reference numerics.
         q, k, v = (
@@ -440,6 +531,26 @@ class SingleStreamDiT(nn.Module):
         if self.blocks_to_swap:
             self.offloader.set_forward_only(False)
             self.prepare_block_swap_before_forward()
+
+    def enable_fused_projections(self) -> int:
+        """Fuse (wq, wk, wv, gate) and (mlp.gate, mlp.up) base GEMMs across main and text-fusion blocks."""
+        count = 0
+        if self.blocks_to_swap and getattr(self, "offloader", None) is not None and hasattr(self.offloader, "enable_fused_projections"):
+            count += self.offloader.enable_fused_projections(self.blocks)
+        else:
+            for b in self.blocks:
+                raw = getattr(b, "block", b)
+                raw = getattr(raw, "_orig_mod", raw)
+                if hasattr(raw, "attn") and raw.attn.enable_fused_projections():
+                    count += 1
+                if hasattr(raw, "mlp") and raw.mlp.enable_fused_projections():
+                    count += 1
+        for tb in list(self.txtfusion.layerwise_blocks) + list(self.txtfusion.refiner_blocks):
+            if hasattr(tb, "attn") and tb.attn.enable_fused_projections():
+                count += 1
+            if hasattr(tb, "mlp") and tb.mlp.enable_fused_projections():
+                count += 1
+        return count
 
     def forward(
         self,

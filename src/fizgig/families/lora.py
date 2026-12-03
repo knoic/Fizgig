@@ -177,7 +177,9 @@ class LoRALinear(nn.Module):
         self.scales[name] = 1.0
 
     def forward(self, x):
-        out = self.base(x)
+        return self.apply_adapters(x, self.base(x))
+
+    def apply_adapters(self, x, out):
         m = METER.on
         if m is not None and self._meter_block is not None and out.dim() >= 2:
             return self._forward_metered(x, out, m)

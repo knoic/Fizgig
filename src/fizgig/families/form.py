@@ -111,7 +111,7 @@ DEFAULTS = {
     "FAMILY_FT_FUSED": True, "FAMILY_FT_REG_DIR": "", "FAMILY_FT_REG_MULT": "0.2",
     "FAMILY_REG_ON": False, "FAMILY_REG_DIR": "", "FAMILY_REG_MULT": "1.0", "FAMILY_REG_USE": REG_MATCH,
     "DATASET_MEGAPIXELS": "0.25", "DATASET_CAPTION_EXT": ".txt", "ENABLE_BUCKET": True, "BUCKET_NO_UPSCALE": True,
-    "ENABLE_CACHE": True, "FAST_DISK_IO": False, "UNCHECKPOINT_BLOCKS": "Off", "MASKED_TRAINING": False, "MASK_FLOOR": "0.1 (recommended)", "MASK_PRIOR": "Off", "FACE_BOOST": False, "FACE_BOOST_AREA": "Face and hair",
+    "ENABLE_CACHE": True, "FAST_DISK_IO": False, "UNCHECKPOINT_BLOCKS": "Off", "FUSE_BLOCK_PROJECTIONS": False, "MASKED_TRAINING": False, "MASK_FLOOR": "0.1 (recommended)", "MASK_PRIOR": "Off", "FACE_BOOST": False, "FACE_BOOST_AREA": "Face and hair",
     "METADATA_TITLE": "", "METADATA_AUTHOR": "", "METADATA_DESCRIPTION": "", "METADATA_LICENSE": "",
     "METADATA_TAGS": "", "METADATA_TRIGGER_PHRASE": "", "METADATA_THUMBNAIL": "",
     "SAMPLE_ENABLED": True, "SAMPLE_PROMPT": "A high quality photo", "SAMPLE_SEED": "1234",
@@ -739,6 +739,10 @@ def form(desc):
         _row("ENABLE_CACHE", "Prepare the cache before training", "check"),
     ], collapsed=True)
     add("experimental", "Experimental", "training", [
+        _row("FUSE_BLOCK_PROJECTIONS", "Fuse QKV+Gate & MLP Gate+Up base GEMMs (experimental)", "check",
+             "Merges each block's 4 Attention input projections (wq/wk/wv/gate) into 1 GEMM and 2 SwiGLU projections "
+             "(gate/up) into 1 GEMM via zero-copy views (8 -> 4 base GEMMs per block, 0 extra VRAM, pure bf16 "
+             "equivalence, ~20% faster block compute). Off by default."),
         _row("UNCHECKPOINT_BLOCKS", "Un-checkpoint tail blocks (experimental)", "combo",
              "Uses spare VRAM to skip activation recompute on the last N blocks (~0.95 GB/block at 1 MP, ~0.26 GB at "
              "0.25 MP; saves ~28 ms/block in bf16 with bit-exact math). Auto measures live free VRAM after model load "
@@ -1870,6 +1874,7 @@ def inputs(desc, values, *, models, python, repo_dir, image_folder, cache_root, 
         enable_bucket=b("ENABLE_BUCKET"), no_upscale=b("BUCKET_NO_UPSCALE"), cache_root=cache_root,
         blocks_swap=s("BLOCKS_SWAP"), enable_cache=b("ENABLE_CACHE"), resuming=bool(s("RESUME_TRAINING")),
         fast_disk_io=b("FAST_DISK_IO"), uncheckpoint_blocks=s("UNCHECKPOINT_BLOCKS"),
+        fuse_block_projections=b("FUSE_BLOCK_PROJECTIONS"),
         send_only_swap=bool(send_only_swap),
         loss_watch={"detect": b("KREA2_LOSS_WATCH") and desc.loss_watch,
                     "per_image_lr": b("KREA2_PER_IMAGE_LR") and desc.loss_watch,
