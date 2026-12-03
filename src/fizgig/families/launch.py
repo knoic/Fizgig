@@ -1285,6 +1285,14 @@ def train_command(desc, inputs, plan):
         cmd += ["--training_maps"]
     if st.get("fast_disk_io"):
         cmd += ["--fast_disk_io"]
+    _ucb = _s(st.get("uncheckpoint_blocks")).lower()
+    if _ucb and not _ucb.startswith("off") and _ucb != "0":
+        if _ucb.startswith("auto"):
+            cmd += ["--uncheckpoint_blocks", "auto"]
+        else:
+            _m_ucb = re.search(r"\d+", _ucb)
+            if _m_ucb and int(_m_ucb.group(0)) > 0:
+                cmd += ["--uncheckpoint_blocks", _m_ucb.group(0)]
     # per-image loss watch (families/loss_watch.py): at any Batch size, a batch's pictures weighed and recorded
     # one by one
     lw = (st.get("loss_watch") or {}) if desc.loss_watch else {}

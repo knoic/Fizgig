@@ -137,7 +137,7 @@ class TestDiskIOPerf(unittest.TestCase):
         self.assertEqual(len(exp), 1)
         self.assertEqual(exp[0]["title"], "Experimental")
         self.assertTrue(exp[0]["collapsed"])
-        self.assertEqual([r["key"] for r in exp[0]["rows"]], ["FAST_DISK_IO"])
+        self.assertEqual([r["key"] for r in exp[0]["rows"]], ["UNCHECKPOINT_BLOCKS", "FAST_DISK_IO"])
 
         base_inputs = {
             **form.DEFAULTS,

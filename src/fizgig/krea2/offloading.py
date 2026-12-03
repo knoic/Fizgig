@@ -630,6 +630,18 @@ class ModelOffloader(Offloader):
         self._submit_move_blocks(blocks, block_idx_to_cpu, block_idx_to_cuda)
 
 
+def _copy_flat_no_version_bump(dst_flat: torch.Tensor, src_flat: torch.Tensor) -> None:
+    """Async H2D copy into a ring buffer at the storage level so autograd's version counter on
+    views (`ring_param[slot]`) is not bumped when a ring slot is reused across un-checkpointed blocks.
+    Safe because `free_event` + `wait_for_block` serialize every slot write/read."""
+    if (dst_flat.dtype == src_flat.dtype and dst_flat.numel() == src_flat.numel()
+            and dst_flat.storage_offset() == 0 and src_flat.storage_offset() == 0
+            and dst_flat.untyped_storage().nbytes() == src_flat.untyped_storage().nbytes()):
+        dst_flat.untyped_storage().copy_(src_flat.untyped_storage(), non_blocking=True)
+    else:
+        dst_flat.copy_(src_flat, non_blocking=True)
+
+
 class _DirectCopier:
     """
     Transfer engine for ``LoRAStreamOffloader`` when the masters are *pinned*: copies a flat pinned host
@@ -658,7 +670,7 @@ class _DirectCopier:
                 ev_a = torch.cuda.Event(enable_timing=True)
                 ev_b = torch.cuda.Event(enable_timing=True)
                 ev_a.record(self.copy_stream)
-            dst_flat.copy_(src_flat, non_blocking=True)  # src is pinned -> async H2D
+            _copy_flat_no_version_bump(dst_flat, src_flat)  # src is pinned -> async H2D
             if self.debug:
                 ev_b.record(self.copy_stream)
                 self._xfer[key] = (ev_a, ev_b)
@@ -738,7 +750,7 @@ class _StagedCopier:
                 ev_a = torch.cuda.Event(enable_timing=True)
                 ev_b = torch.cuda.Event(enable_timing=True)
                 ev_a.record(self.copy_stream)
-            dst_flat.copy_(staging, non_blocking=True)  # pinned -> device, async
+            _copy_flat_no_version_bump(dst_flat, staging)  # pinned -> device, async
             if self.debug:
                 ev_b.record(self.copy_stream)
             done = self.copy_stream.record_event()  # H2D complete == this staging buffer is free again
@@ -982,6 +994,7 @@ class LoRAStreamOffloader:
             for handle in getattr(self, "remove_handles", []):
                 handle.remove()
             self.remove_handles = []
+
 
     def __del__(self):
         if getattr(self, "supports_backward", False):

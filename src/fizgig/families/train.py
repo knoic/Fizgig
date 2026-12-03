@@ -1239,6 +1239,50 @@ def _reg_limit(group, per_epoch, say=False):
     group.cumulative_sizes = group.cumsum(group.datasets)
 
 
+def _resolve_uncheckpoint_blocks(spec, *, dit, desc, driver, swapped, gradient_checkpointing, finetune,
+                                 params, optimizer, mp_step, current_gc_off=0):
+    """Resolve --uncheckpoint_blocks ('off' | 'auto' | '<N>'): how many tail blocks skip gradient checkpointing."""
+    raw = str(spec or "off").strip().lower()
+    if raw in ("", "off", "0", "false", "none"):
+        return current_gc_off
+    if finetune or not gradient_checkpointing:
+        return current_gc_off
+    n_blocks = int(getattr(desc, "n_blocks", 0) or 0)
+    if n_blocks <= 0:
+        return current_gc_off
+    if swapped:
+        from fizgig.krea2.offloading import LoRAStreamOffloader
+        if not isinstance(getattr(dit, "offloader", None), LoRAStreamOffloader):
+            logger.info("[checkpointing] un-checkpointing tail blocks with Blocks Swap needs Faster block swap "
+                        "(send-only) - keeping all blocks checkpointed")
+            return current_gc_off
+    if raw.startswith("auto"):
+        free_gb = quant.free_vram_gb()
+        n_elems = sum(p.numel() for p in (params or ()))
+        grad_gb = (4 * n_elems) / 1024 ** 3
+        opt_state_gb = 0.0
+        if optimizer is not None and not getattr(optimizer, "state", None):
+            opt_name = optimizer.__class__.__name__.lower()
+            sb = 4 if "muon" in opt_name else (2 if "8bit" in opt_name else 8)
+            opt_state_gb = (sb * n_elems) / 1024 ** 3
+        bwd_and_margin_gb = 1.25 * max(0.25, float(mp_step)) + 2.4
+        budget_gb = free_gb - grad_gb - opt_state_gb - bwd_and_margin_gb
+        per_block_gb = max(0.26, 0.96 * float(mp_step))
+        n = max(0, min(n_blocks, int(budget_gb // per_block_gb)))
+        logger.info(
+            f"[checkpointing] un-checkpoint auto: {n}/{n_blocks} tail block(s) without recompute "
+            f"(free {free_gb:.2f} GB, budget {max(0.0, budget_gb):.2f} GB, ~{per_block_gb:.2f} GB/block at {mp_step:.2f} MP)"
+        )
+        return max(current_gc_off, n)
+    m = re.search(r"\d+", raw)
+    if not m:
+        return current_gc_off
+    n = max(0, min(n_blocks, int(m.group(0))))
+    if n > 0:
+        logger.info(f"[checkpointing] un-checkpoint manual: last {n}/{n_blocks} block(s) run without recompute")
+    return n
+
+
 def train_family(family, dit_path, dataset_config, output_dir, output_name, *, network_dim=32, network_alpha=32,
                  preview_small_card_cap=0,
                  learning_rate=1e-4, max_train_epochs=16, save_every_n_epochs=1, save_until_epoch=0,
@@ -1258,7 +1302,7 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
                  metadata_title=None, metadata_author=None, metadata_description=None, metadata_license=None,
                  metadata_tags=None, metadata_trigger_phrase=None, metadata_thumbnail=None,
                  resume_state_dir=None, adaptive_lr=False, adaptive_lr_min=1e-4, adaptive_lr_max=2e-4,
-                 fast_disk_io=False,
+                 fast_disk_io=False, uncheckpoint_blocks="off",
                  max_grad_norm=1.0, ema_decay=0.0, optimizer_type=None, optimizer_args="",
                  lr_scheduler="constant", lr_warmup_steps=0, lr_scheduler_num_cycles=1, lr_scheduler_power=1.0,
                  gradient_accumulation_steps=1, compile_blocks="auto", gradient_checkpointing="auto", blocks_to_swap=0, network_type="lora", lokr_factor=8,
@@ -1964,7 +2008,7 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
             pass
         elif not gradient_checkpointing:
             logger.info("[block swap] send-only off: gradient checkpointing is off this run - classic swap")
-        elif gc_off_blocks:
+        elif gc_off_blocks and not getattr(driver, "send_only_block_swap", False):
             logger.info(f"[block swap] send-only off: {gc_off_blocks} block(s) run un-checkpointed - classic swap")
         elif 0 < int(blocks_to_swap or 0) < 4:
             logger.info(f"[block swap] Faster block swap is off for this run: only {blocks_to_swap} blocks swapped (it helps from 4)")
@@ -2109,9 +2153,6 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
 
     if slider_prompts:
         render_bank()
-    if do_compile:                       # decided before the load (below the Auto plan), applied last
-        driver.compile_blocks(dit, "outside" if do_compile == "outside" else "inside",
-                              blocks_to_swap if swapped else 0)
     from fizgig.training.optimizers import (automagic4_braked, automagic4_detail, create_optimizer, group_rates, owns_its_rate,
                                             shown_lr)
     if ftr is not None:
@@ -2215,6 +2256,19 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
             ema.load_state_dict(_esd)
         logger.info(f"[resume] from {resume_state_dir}: continuing at epoch {start_epoch + 1}/{max_train_epochs}")
     from fizgig.families.loss_watch import Watch
+    _mp_step = (_largest_bucket_mp(group) or 0.25) * (bsz if bsz > 1 else 1)
+    gc_off_blocks = _resolve_uncheckpoint_blocks(
+        uncheckpoint_blocks, dit=dit, desc=desc, driver=driver, swapped=bool(swapped),
+        gradient_checkpointing=gradient_checkpointing, finetune=finetune,
+        params=params, optimizer=optimizer, mp_step=_mp_step, current_gc_off=gc_off_blocks,
+    )
+    if gradient_checkpointing:
+        dit.gc_off_blocks = gc_off_blocks
+        if gc_off_blocks and do_compile:
+            do_compile = "outside"
+    if do_compile:                       # decided before the load (below the Auto plan), applied after memory is settled
+        driver.compile_blocks(dit, "outside" if do_compile == "outside" else "inside",
+                              blocks_to_swap if swapped else 0)
     watch = Watch(output_dir, group, user_config, driver, log=log_per_image_loss, per_image_lr=per_image_lr,
                   auto_recaption=auto_recaption, warmup_look=warmup_look_outliers,
                   resume=bool(resume_state_dir), start_epoch=start_epoch, te_path=te_path,
@@ -3638,6 +3692,8 @@ def setup_parser():
     p.add_argument("--log_per_image_loss", action="store_true", help="detect problem images (Problem Images window)")
     p.add_argument("--fast_disk_io", action="store_true",
                    help="experimental: RAM-cache dataset caches, prefetch batches, and batch loss-log flushes")
+    p.add_argument("--uncheckpoint_blocks", default="off",
+                   help="experimental: 'off', 'auto' (fit free VRAM), or number of tail blocks to skip recompute")
     p.add_argument("--training_maps", action="store_true",
                    help="training maps: where a few fixed pictures are still wrong and where the LoRA acts, each epoch")
     p.add_argument("--training_maps_images", type=int, default=3, help="how many pictures the training maps follow")
@@ -3848,7 +3904,7 @@ def main():
         a.family, a.dit, a.dataset_config, a.output_dir, a.output_name, precision=a.precision,
         blocks_to_swap=a.blocks_to_swap, send_only_swap=a.send_only_swap, speed_lora_strength=a.speed_lora_strength, network_type=a.network_type, lokr_factor=a.lokr_factor,
         log_per_image_loss=a.log_per_image_loss, per_image_lr=a.per_image_lr, auto_recaption=a.auto_recaption,
-        fast_disk_io=a.fast_disk_io,
+        fast_disk_io=a.fast_disk_io, uncheckpoint_blocks=a.uncheckpoint_blocks,
         training_maps=a.training_maps, training_maps_images=a.training_maps_images,
         warmup_look_outliers=a.warmup_look_outliers, trigger_word=a.trigger_word, trigger_position=a.trigger_position,
         recaption_triggers=a.recaption_triggers,

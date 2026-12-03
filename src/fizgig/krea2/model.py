@@ -503,7 +503,8 @@ class SingleStreamDiT(nn.Module):
                 if offloader is not None:
                     offloader.wait_for_block(index)
                 combined = block(combined, tvec, freqs, attn_params)
-            elif self.gradient_checkpointing and self.training:
+            elif (self.gradient_checkpointing and self.training
+                  and index < len(self.blocks) - int(getattr(self, "gc_off_blocks", 0) or 0)):
                 combined = torch.utils.checkpoint.checkpoint(
                     _run_krea2_block, block, index, offloader, combined, tvec, freqs, attn_params,
                     use_reentrant=False
