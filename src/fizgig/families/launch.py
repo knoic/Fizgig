@@ -1287,6 +1287,8 @@ def train_command(desc, inputs, plan):
         cmd += ["--fast_disk_io"]
     if st.get("fuse_block_projections"):
         cmd += ["--fuse_block_projections"]
+    if st.get("native_gqa"):
+        cmd += ["--native_gqa"]
     _ucb = _s(st.get("uncheckpoint_blocks")).lower()
     if _ucb and not _ucb.startswith("off") and _ucb != "0":
         if _ucb.startswith("auto"):
