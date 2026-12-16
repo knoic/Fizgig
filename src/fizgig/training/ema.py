@@ -54,8 +54,14 @@ class EMAWeights:
         self.n += 1
         d = min(self.decay, (1 + self.n) / (self.ramp + self.n))
         if not self.on_cpu:
-            for s, p in zip(self.shadow, self.params):
-                s.mul_(d).add_(p.detach().float(), alpha=1.0 - d)
+            if (
+                self.shadow
+                and all(s.dtype == p.dtype and s.device == p.device for s, p in zip(self.shadow, self.params))
+            ):
+                torch._foreach_lerp_(self.shadow, [p.detach() for p in self.params], 1.0 - d)
+            else:
+                for s, p in zip(self.shadow, self.params):
+                    s.mul_(d).add_(p.detach().float(), alpha=1.0 - d)
             return
         self.sync()                           # the staging buffers are free again
         for st, p in zip(self._stage, self.params):
