@@ -1386,8 +1386,8 @@ function cardSpeedupsCard() {
     box ? el("label", {class: "checkbox-label"}, box, " " + name) : el("div", {class: "speedup-name", text: name}),
     el("div", {class: "speedup-for", text: forWhat}),
     ...notes.map((n) => typeof n === "string" ? el("div", {class: "field-hint", text: n}) : n),
-    el("div", {class: "speedup-more"}, el("a", {href: GUIDE + guide, target: "_blank", rel: "noopener",
-                                                text: "More in the guide"})));
+    guide ? el("div", {class: "speedup-more"}, el("a", {href: GUIDE + guide, target: "_blank", rel: "noopener",
+                                                        text: "More in the guide"})) : null);
   const rows = [];
   if (S.rocm) {
     rows.push(
@@ -1432,6 +1432,18 @@ function cardSpeedupsCard() {
         "compare s/step in the log. Works with or without pinned RAM.",
         "Fine-tunes and other models keep the usual swap. It also stays off for a run with NF4, with gradient " +
         "checkpointing off, or with fewer than 4 blocks swapped, and the log says why. From the next run."),
+      setting(tick("bf16_stream_compress", "0"), "Lossless BF16 block compression (send-only swap)",
+        "For Krea 2 BF16 LoRA training with Faster block swap (send-only) on: shrinks H2D block transfers " +
+        "and pinned RAM by ~25% with bit-exact Triton decompression.", "",
+        "Off by default. Packs BF16 weights' narrow exponent range into 4-bit codes plus a tiny sparse escape table, " +
+        "decompressing in-place on the GPU (~220 MB scratch VRAM, ~5-6 GB less RAM, 100% bit-exact BF16). " +
+        "Only activates on BF16 bases with Faster block swap on; INT8/NF4 skip it automatically. From the next run."),
+      setting(tick("cudnn_training_sdpa", "0"), "Use cuDNN SDPA during training",
+        "For NVIDIA DiT training runs (Krea 2, Klein): uses cuDNN's faster attention kernel instead of PyTorch's " +
+        "default.", "",
+        "Off by default: cuDNN spends ~1.3 s planning the first time it sees each sequence length, so short " +
+        "multi-bucket runs can be slower. Worth enabling on longer runs or runs with few sequence shapes (such " +
+        "as Background kept on), where steady steps run ~6% faster. From the next run."),
       ...(S.sysmemOption ? [setting(null, "Stop Windows moving training into system RAM",
         "For training on Windows.", "INSTALL.md#training-suddenly-several-times-slower-windows-shared-gpu-memory",
         "When the card fills up, NVIDIA's driver can quietly move part of a run into system RAM, and training runs " +
@@ -1439,6 +1451,15 @@ function cardSpeedupsCard() {
         "updates can switch it back on.",
         el("div", {class: "field-row"}, el("button", {class: "btn", text: "Show how",
           onclick: () => sysmemOpen(true)})))] : []));
+  }
+  if (card) {
+    rows.push(
+      setting(tick("high_priority_training", "0"), "Prioritise training over desktop smoothness",
+        "For training while using remote desktop or other GPU apps: keeps full Windows process priority and gives " +
+        "Krea 2's H2D block swap stream high CUDA priority.", "",
+        "Off by default: training runs at below-normal Windows priority so the desktop stays responsive. Turn this " +
+        "on when remote desktop capture or desktop rendering stalls block prefetch; the UI or desktop may feel " +
+        "less responsive while a run is active. From the next run."));
   }
   const intro = card ? `Your card: ${card.name}${card.total_gb ? ` (${Math.round(card.total_gb)} GB)` : ""}. ` : "";
   return el("div", {class: "section-card"},

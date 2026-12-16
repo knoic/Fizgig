@@ -402,7 +402,7 @@ PREF_DEFAULTS = {"lora_output_dir": "output_loras", "profiles_dir": "user_data/p
                  "studio_outputs_dir": "Studio_Outputs",
                  "runpod_stop_when_done": "0", "inference_blocks_to_swap": "Auto (detect from GPU)",
                  "inference_int8": "0" if ROCM_LAUNCH else "1", "inference_sageattention": "0", "lan_discovery": "1",
-                 "update_check": "1", "pin_block_swap": "0", "send_only_block_swap": "0", "rocm_conv_bands": "1",
+                 "update_check": "1", "pin_block_swap": "0", "send_only_block_swap": "0", "bf16_stream_compress": "0", "high_priority_training": "0", "cudnn_training_sdpa": "0", "rocm_conv_bands": "1",
                  "rocm_miopen": "1",
                  # Choose…: the computer's own Open / folder window, or Fizgig's chooser (its buttons jump to the
                  # training and output folders). Off on Windows by default (#387), on elsewhere
@@ -480,7 +480,7 @@ def set_folder_lora_name(folder, name):
 # the Preferences settings Reset to defaults puts back (the model files are never reset)
 SETTING_PREFS = ("lora_output_dir", "profiles_dir", "cache_dir", "studio_outputs_dir", "input_lora_dir", "input_ref_dir",
                  "inference_blocks_to_swap", "inference_int8", "inference_sageattention", "lan_discovery", "update_check",
-                 "native_file_window", "pin_block_swap", "send_only_block_swap", "rocm_conv_bands", "rocm_miopen")
+                 "native_file_window", "pin_block_swap", "send_only_block_swap", "bf16_stream_compress", "high_priority_training", "cudnn_training_sdpa", "rocm_conv_bands", "rocm_miopen")
 
 
 def load_prefs() -> dict:
@@ -2378,14 +2378,27 @@ def _queue_starter(item):
     return False, r.get("error") or "; ".join(r.get("problems") or ["it couldn't start"])
 
 
+def _high_priority_training(prefs=None) -> bool:
+    """Whether training keeps normal Windows process priority and gives H2D copy streams high CUDA priority."""
+    env = os.environ.get("FIZGIG_HIGH_PRIO_TRAINING", "").strip()
+    if env in ("0", "1"):
+        return env == "1"
+    p = prefs if prefs is not None else load_prefs()
+    return str(p.get("high_priority_training", "0")).strip() in ("1", "True", "true")
+
+
 def _popen(cmd):
     """As the desktop's run_subprocess: UTF-8, unbuffered, the chosen GPU, its own process group (and below-normal
-    priority on Windows, so the desktop stays smooth)."""
-    env = gpu_env(dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1"))
+    priority on Windows unless high_priority_training is enabled, so the desktop stays smooth)."""
+    high_prio = _high_priority_training()
+    env = gpu_env(dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1",
+                       FIZGIG_HIGH_PRIO_TRAINING=("1" if high_prio else "0")))
     kw = {}
     if os.name == "nt":
-        kw["creationflags"] = (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-                               | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        if not high_prio:
+            flags |= subprocess.BELOW_NORMAL_PRIORITY_CLASS
+        kw["creationflags"] = flags
     else:
         kw["start_new_session"] = True
     return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
@@ -5230,7 +5243,7 @@ class Handler(BaseHTTPRequestHandler):
                 if "inference_int8" in ch:
                     ch["inference_int8"] = "1" if ch["inference_int8"] in (True, "1", 1) else "0"
                 for k in ("lan_discovery", "update_check", "qt_disable_gpu", "inference_sageattention", "native_file_window",
-                          "pin_block_swap", "send_only_block_swap", "rocm_conv_bands", "rocm_miopen",
+                          "pin_block_swap", "send_only_block_swap", "bf16_stream_compress", "high_priority_training", "cudnn_training_sdpa", "rocm_conv_bands", "rocm_miopen",
                           *(k for k in ch if k in autosave_keys)):
                     if k in ch:
                         ch[k] = "1" if ch[k] in (True, "1", 1) else "0"

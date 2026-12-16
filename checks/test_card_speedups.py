@@ -123,3 +123,103 @@ def test_every_guide_link_on_the_card_lands_on_a_heading():
         text = open(os.path.join(root, "docs", doc), encoding="utf-8").read()
         heads = {slug(m) for m in re.findall(r"^#{1,6} (.+)$", text, re.M)}
         assert anchor in heads, f"{doc}#{anchor} has no heading"
+
+
+def test_high_priority_training_follows_tick_and_sets_popen_and_stream(prefs, monkeypatch):
+    import subprocess
+    import torch
+    from fizgig.krea2 import offloading
+    from fizgig.web import server
+
+    assert server.PREF_DEFAULTS["high_priority_training"] == "0"
+    assert "high_priority_training" in server.SETTING_PREFS
+
+    monkeypatch.delenv("FIZGIG_HIGH_PRIO_TRAINING", raising=False)
+    monkeypatch.setattr(server, "load_prefs", lambda: {**server.PREF_DEFAULTS})
+    assert offloading.high_priority_copy_stream() is False
+
+    seen = []
+
+    def fake_popen(cmd, **kw):
+        seen.append(kw)
+        return object()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    server._popen(["python", "x.py"])
+    assert seen[-1]["env"]["FIZGIG_HIGH_PRIO_TRAINING"] == "0"
+    if os.name == "nt":
+        assert seen[-1]["creationflags"] & subprocess.BELOW_NORMAL_PRIORITY_CLASS
+
+    prefs(high_priority_training="1")
+    monkeypatch.setattr(server, "load_prefs", lambda: {**server.PREF_DEFAULTS, "high_priority_training": "1"})
+    assert offloading.high_priority_copy_stream() is True
+    server._popen(["python", "x.py"])
+    assert seen[-1]["env"]["FIZGIG_HIGH_PRIO_TRAINING"] == "1"
+    if os.name == "nt":
+        assert not (seen[-1]["creationflags"] & subprocess.BELOW_NORMAL_PRIORITY_CLASS)
+
+    monkeypatch.setenv("FIZGIG_HIGH_PRIO_TRAINING", "0")
+    assert offloading.high_priority_copy_stream() is False
+    monkeypatch.setenv("FIZGIG_HIGH_PRIO_TRAINING", "1")
+    assert offloading.high_priority_copy_stream() is True
+
+    if torch.cuda.is_available() and torch.cuda.Stream.priority_range()[1] < 0:
+        assert offloading._cuda_copy_stream(torch.device("cuda")).priority == -1
+        monkeypatch.setenv("FIZGIG_HIGH_PRIO_TRAINING", "0")
+        assert offloading._cuda_copy_stream(torch.device("cuda")).priority == 0
+
+
+def test_cudnn_training_sdpa_follows_tick_and_env(prefs, monkeypatch):
+    import torch
+    from fizgig.modules import sdpa
+    from fizgig.web import server
+
+    assert server.PREF_DEFAULTS["cudnn_training_sdpa"] == "0"
+    assert "cudnn_training_sdpa" in server.SETTING_PREFS
+
+    monkeypatch.delenv("FIZGIG_SDPA_BACKEND", raising=False)
+    assert sdpa._training_choice() == "auto"
+    prefs(cudnn_training_sdpa="1")
+    assert sdpa._training_choice() == "cudnn"
+    prefs(cudnn_training_sdpa="0")
+    assert sdpa._training_choice() == "auto"
+
+    monkeypatch.setenv("FIZGIG_SDPA_BACKEND", "cudnn")
+    assert sdpa._training_choice() == "cudnn"
+    prefs(cudnn_training_sdpa="1")
+    monkeypatch.setenv("FIZGIG_SDPA_BACKEND", "default")
+    assert sdpa._training_choice() == "default"
+
+    monkeypatch.delenv("FIZGIG_SDPA_BACKEND", raising=False)
+    monkeypatch.setattr(sdpa, "_PREF_CUDNN", None)
+    if torch.cuda.is_available():
+        sdpa.prime()
+
+        @torch.compile(fullgraph=True)
+        def _compiled(x):
+            with sdpa.masked_ctx(None):
+                return torch.nn.functional.scaled_dot_product_attention(x, x, x)
+
+        q = torch.randn(1, 4, 16, 64, device="cuda", dtype=torch.bfloat16)
+        assert _compiled(q).shape == q.shape
+
+
+def test_bf16_stream_compress_follows_tick_and_env(prefs, monkeypatch):
+    from fizgig.krea2 import offloading
+    from fizgig.web import server
+
+    assert server.PREF_DEFAULTS["bf16_stream_compress"] == "0"
+    assert "bf16_stream_compress" in server.SETTING_PREFS
+
+    monkeypatch.delenv("FIZGIG_BF16_STREAM_COMPRESS", raising=False)
+    assert offloading.bf16_stream_compress_enabled() is False
+    prefs(bf16_stream_compress="1")
+    assert offloading.bf16_stream_compress_enabled() is True
+    prefs(bf16_stream_compress="0")
+    assert offloading.bf16_stream_compress_enabled() is False
+
+    monkeypatch.setenv("FIZGIG_BF16_STREAM_COMPRESS", "1")
+    assert offloading.bf16_stream_compress_enabled() is True
+    prefs(bf16_stream_compress="1")
+    monkeypatch.setenv("FIZGIG_BF16_STREAM_COMPRESS", "0")
+    assert offloading.bf16_stream_compress_enabled() is False

@@ -3,12 +3,57 @@
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass
 import gc
+import os
 import time
 from typing import Optional
 import torch
 import torch.nn as nn
+
+
+def high_priority_copy_stream() -> bool:
+    """Whether H2D/swap streams request high CUDA priority (Preferences > high_priority_training, or
+    FIZGIG_HIGH_PRIO_TRAINING=0/1)."""
+    env = os.environ.get("FIZGIG_HIGH_PRIO_TRAINING", "").strip()
+    if env in ("0", "1"):
+        return env == "1"
+    from fizgig.user_data import pref
+
+    return pref("high_priority_training", "0").strip() in ("1", "True", "true")
+
+
+def bf16_stream_compress_enabled() -> bool:
+    """Whether LoRAStreamOffloader compresses frozen BF16 blocks losslessly over PCIe H2D
+    (Preferences > bf16_stream_compress, or FIZGIG_BF16_STREAM_COMPRESS=0/1)."""
+    env = os.environ.get("FIZGIG_BF16_STREAM_COMPRESS", "").strip()
+    if env in ("0", "1"):
+        return env == "1"
+    try:
+        from fizgig.user_data import pref
+
+        return pref("bf16_stream_compress", "0").strip() in ("1", "True", "true")
+    except Exception:
+        return False
+
+
+def async_bf16_unpack_enabled() -> bool:
+    """Whether compressed BF16 blocks unpack asynchronously on a dedicated unpack_stream right
+    after H2D DMA completes. Off by default: measured on RTX 4080 (28-block Krea 2 BF16) that
+    concurrent Triton unpack on a second stream thrashes L2/SM scheduling with cuBLAS GEMMs
+    (+1.29 s/step slower than compute-stream unpack). Set FIZGIG_ASYNC_BF16_UNPACK=1 to opt in."""
+    return os.environ.get("FIZGIG_ASYNC_BF16_UNPACK", "0").strip() == "1"
+
+
+def _cuda_copy_stream(device: torch.device) -> torch.cuda.Stream:
+    if high_priority_copy_stream():
+        try:
+            if torch.cuda.Stream.priority_range()[1] < 0:
+                return torch.cuda.Stream(device=device, priority=-1)
+        except Exception:
+            pass
+    return torch.cuda.Stream(device=device)
 
 
 # Keep these functions here for portability, and private to avoid confusion with the ones in device_utils.py
@@ -94,6 +139,7 @@ class BlockSwapConfig:
     ring_size: int = 2  # (h2d_only) number of GPU ring buffers for streamed blocks; 2 = double buffering
     debug: bool = False
     cpu_weights: Optional[dict[nn.Parameter, torch.Tensor]] = None
+    bf16_compress: Optional[bool] = None  # None -> read pref / FIZGIG_BF16_STREAM_COMPRESS; True/False -> override
 
     @classmethod
     def from_args(cls, args, device: torch.device, supports_backward: bool) -> "BlockSwapConfig":
@@ -150,6 +196,7 @@ def create_offloader(block_type: str, blocks: list[nn.Module], num_blocks: int, 
             ring_size=config.ring_size,
             use_pinned_memory=config.use_pinned_memory,
             debug=config.debug,
+            bf16_compress=config.bf16_compress,
         )
     return ModelOffloader(
         block_type,
@@ -196,7 +243,7 @@ class Offloader:
         self.thread_pool = ThreadPoolExecutor(max_workers=1)
         self.futures = {}
         self.cuda_available = device.type == "cuda"
-        self.stream = torch.cuda.Stream(device=device) if self.cuda_available else None
+        self.stream = _cuda_copy_stream(device) if self.cuda_available else None
 
         # Staging buffers for cuda offloading without large pinned memory. These are pinned memory buffers to speed up the transfer between CPU and GPU
         # We create one staging buffer per transfer direction (A: GPU to CPU, B: CPU to GPU)
@@ -646,7 +693,7 @@ class _DirectCopier:
     def __init__(self, device: torch.device, debug: bool = False):
         self.device = device
         self.debug = debug
-        self.copy_stream = torch.cuda.Stream(device=device)
+        self.copy_stream = _cuda_copy_stream(device)
         self._events = {}  # key -> cuda.Event recording H2D completion
         self._xfer = {}  # key -> (ev_a, ev_b) transfer-timing events (debug only)
 
@@ -707,7 +754,7 @@ class _StagedCopier:
         self.device = device
         self.num_staging = max(1, num_staging)
         self.debug = debug
-        self.copy_stream = torch.cuda.Stream(device=device)
+        self.copy_stream = _cuda_copy_stream(device)
         self._pool = ThreadPoolExecutor(max_workers=1)
         self._futures = {}  # key -> Future -> (load_event, (ev_a, ev_b))
         self._xfer = {}  # key -> (ev_a, ev_b) transfer-timing events (debug only)
@@ -785,6 +832,292 @@ class _StagedCopier:
             pool.shutdown(wait=False)
 
 
+def _wddm_pace_enabled() -> bool:
+    """Windows WDDM 1-block CPU pacing for pinned async H2D offloading.
+
+    On Windows WDDM, letting the CPU enqueue >1 block of cross-stream compute<->copy dependencies
+    ahead of the GPU causes WDDM's scheduler to flatten adjacent blocks into serial ping-pong
+    barriers (+25–36 ms dead stall per 2–3 blocks). Waiting for the previous block's completion
+    event before submitting the next block restores 98% hardware overlap (~30–55% faster).
+    Set FIZGIG_WDDM_PACE=0 to disable for A/B testing.
+    """
+    import os
+    import sys
+
+    env = os.environ.get("FIZGIG_WDDM_PACE", "").strip().lower()
+    if env in ("0", "off", "false", "no"):
+        return False
+    if env in ("1", "on", "true", "yes"):
+        return True
+    return sys.platform == "win32"
+
+
+class _CompressedDirectCopier:
+    """
+    Transfer + in-place GPU unpack engine for ``LoRAStreamOffloader`` with lossless BF16 compression
+    and *pinned* single-buffer compressed host masters.
+
+    Decouples PCIe DMA 100% from SM execution (matching ``_DirectCopier``'s full compute/DMA overlap):
+      - ``submit`` issues ONE contiguous async H2D ``copy_`` (~622 MiB) on ``copy_stream`` straight into
+        ``ring_flat[slot][:compressed_nbytes]``, gated only by ``gate_event`` (no SM or staging lock).
+      - ``finalize_on_compute`` runs in ``wait_for_block`` on the compute stream right after
+        ``wait_event(ev_dma)``, unpacking ``ring_flat[slot]`` in-place via a shared ~18 MiB scratch
+        buffer and 128-bit coalesced right-to-left tiled Triton waves.
+    """
+
+    def __init__(self, device: torch.device, debug: bool = False):
+        self.device = device
+        self.debug = debug
+        self.copy_stream = _cuda_copy_stream(device)
+        self.async_unpack = async_bf16_unpack_enabled()
+        self.unpack_stream = torch.cuda.Stream(device=device) if self.async_unpack else None
+        self._scratch: Optional[torch.Tensor] = None
+        self._events = {}  # key -> cuda.Event recording H2D DMA (or async unpack) completion
+        self._pending_unpack = {}  # key -> (dst_flat, CompressedBlock) awaiting compute-stream unpack
+        self._prev_unpack_ev: Optional[torch.cuda.Event] = None  # serializes shared _scratch on unpack_stream
+        self._slot_unpack_ev = {}  # id(dst_flat) -> last unpack completion event on that ring slot
+        self._xfer = {}  # key -> (ev_a, ev_b) H2D transfer-timing events (debug only)
+
+    def ensure_scratch(self, nbytes: int):
+        need = max(16, int(nbytes))
+        if self._scratch is None or self._scratch.numel() < need:
+            if self._prev_unpack_ev is not None:
+                self._prev_unpack_ev.synchronize()
+            self._scratch = torch.empty(need, dtype=torch.uint8, device=self.device)
+
+    def submit(self, key, dst_flat: torch.Tensor, src_block, gate_event=None, ctx: str = "fwd"):
+        # Bump autograd version counter on current stream BEFORE copy_stream touches dst_flat,
+        # so Windows WDDM never inserts a post-DMA copy->compute barrier on compute_stream.
+        dst_flat[:0].zero_()
+        slot_id = id(dst_flat)
+        prev_slot_ev = self._slot_unpack_ev.get(slot_id)
+        ev_a = ev_b = None
+        with torch.cuda.stream(self.copy_stream):
+            if gate_event is not None:
+                self.copy_stream.wait_event(gate_event)  # do not overwrite a buffer still used by compute
+            if prev_slot_ev is not None:
+                self.copy_stream.wait_event(prev_slot_ev)  # do not overwrite a buffer still being unpacked
+            if self.debug:
+                ev_a = torch.cuda.Event(enable_timing=True)
+                ev_b = torch.cuda.Event(enable_timing=True)
+                ev_a.record(self.copy_stream)
+            dst_flat[: src_block.compressed_nbytes].copy_(src_block.packed, non_blocking=True)
+            if self.debug:
+                ev_b.record(self.copy_stream)
+                self._xfer[key] = (ev_a, ev_b)
+            ev_dma = self.copy_stream.record_event()
+            ev_dma.query()  # flush WDDM command queue so PCIe DMA starts immediately
+
+        if self.async_unpack and self.unpack_stream is not None:
+            from fizgig.krea2.bf16_codec import unpack_block_inplace
+
+            self.ensure_scratch(src_block.scratch_nbytes)
+            with torch.cuda.stream(self.unpack_stream):
+                self.unpack_stream.wait_event(ev_dma)
+                if self._prev_unpack_ev is not None:
+                    self.unpack_stream.wait_event(self._prev_unpack_ev)
+                unpack_block_inplace(dst_flat, src_block, self._scratch)
+                ev_unpack = self.unpack_stream.record_event()
+            self._prev_unpack_ev = ev_unpack
+            self._slot_unpack_ev[slot_id] = ev_unpack
+            self._events[key] = ev_unpack
+        else:
+            self._events[key] = ev_dma
+            self._pending_unpack[key] = (dst_flat, src_block)
+
+    def wait(self, key):
+        return self._events.get(key)
+
+    def finalize_on_compute(self, key):
+        pending = self._pending_unpack.pop(key, None)
+        if pending is None:
+            return
+        from fizgig.krea2.bf16_codec import unpack_block_inplace
+
+        dst_flat, src_block = pending
+        self.ensure_scratch(src_block.scratch_nbytes)
+        unpack_block_inplace(dst_flat, src_block, self._scratch)
+
+    def discard_pending(self, key):
+        self._pending_unpack.pop(key, None)
+
+    def pop_xfer_timing(self, key):
+        return self._xfer.pop(key, None)
+
+    def sync(self):
+        self.copy_stream.synchronize()
+        if self.unpack_stream is not None:
+            self.unpack_stream.synchronize()
+
+    def reset(self):
+        self.sync()
+        self._events.clear()
+        self._pending_unpack.clear()
+        self._prev_unpack_ev = None
+        self._slot_unpack_ev.clear()
+        self._xfer.clear()
+
+    def release(self):
+        self.reset()
+        self._scratch = None
+
+
+class _CompressedStagedCopier:
+    """
+    Transfer + in-place GPU unpack engine for ``LoRAStreamOffloader`` with lossless BF16 compression
+    when compressed masters stay in *pageable* CPU RAM: a background worker thread stages each single
+    compressed block through a small pinned CPU pool into ``ring_flat[slot]`` on ``copy_stream``, and
+    unpacks in-place on ``unpack_stream`` (or on compute stream if async unpack is disabled).
+    """
+
+    def __init__(self, device: torch.device, num_staging: int = 2, debug: bool = False):
+        self.device = device
+        self.num_staging = max(1, int(num_staging))
+        self.debug = debug
+        self.copy_stream = _cuda_copy_stream(device)
+        self.async_unpack = async_bf16_unpack_enabled()
+        self.unpack_stream = torch.cuda.Stream(device=device) if self.async_unpack else None
+        self._pool = ThreadPoolExecutor(max_workers=1)
+        self._futures = {}
+        self._pending_unpack = {}
+        self._prev_unpack_ev: Optional[torch.cuda.Event] = None
+        self._slot_unpack_ev = {}
+        self._xfer = {}
+        self._cpu_stages: Optional[list[torch.Tensor]] = None
+        self._cpu_free: list[Optional[torch.cuda.Event]] = [None] * self.num_staging
+        self._scratch: Optional[torch.Tensor] = None
+        self._rr = 0
+
+    def ensure_scratch(self, nbytes: int):
+        need = max(16, int(nbytes))
+        if self._scratch is None or self._scratch.numel() < need:
+            if self._prev_unpack_ev is not None:
+                self._prev_unpack_ev.synchronize()
+            self._scratch = torch.empty(need, dtype=torch.uint8, device=self.device)
+
+    def _ensure_cpu_stages(self, nbytes: int):
+        need = max(16, int(nbytes))
+        if self._cpu_stages is None or self._cpu_stages[0].numel() < need:
+            self.sync()
+            self._cpu_stages = [
+                torch.empty(need, dtype=torch.uint8, device="cpu").pin_memory(device=self.device)
+                for _ in range(self.num_staging)
+            ]
+            self._cpu_free = [None] * self.num_staging
+
+    def _run(self, dst_flat: torch.Tensor, src_block, gate_event):
+        dev = self.device.index if self.device.index is not None else torch.cuda.current_device()
+        torch.cuda.set_device(dev)
+
+        p = self._rr
+        self._rr = (p + 1) % self.num_staging
+        free_cpu = self._cpu_free[p]
+        if free_cpu is not None:
+            free_cpu.synchronize()
+
+        n = src_block.compressed_nbytes
+        cpu_view = self._cpu_stages[p][:n]
+        if cpu_view.is_contiguous() and src_block.packed.is_contiguous():
+            ctypes.memmove(cpu_view.data_ptr(), src_block.packed.data_ptr(), n)
+        else:
+            cpu_view.copy_(src_block.packed)
+
+        slot_id = id(dst_flat)
+        prev_slot_ev = self._slot_unpack_ev.get(slot_id)
+        ev_a = ev_b = None
+        with torch.cuda.stream(self.copy_stream):
+            if gate_event is not None:
+                self.copy_stream.wait_event(gate_event)
+            if prev_slot_ev is not None:
+                self.copy_stream.wait_event(prev_slot_ev)
+            if self.debug:
+                ev_a = torch.cuda.Event(enable_timing=True)
+                ev_b = torch.cuda.Event(enable_timing=True)
+                ev_a.record(self.copy_stream)
+            dst_flat[:n].copy_(cpu_view, non_blocking=True)
+            if self.debug:
+                ev_b.record(self.copy_stream)
+            done = self.copy_stream.record_event()
+        self._cpu_free[p] = done
+
+        if self.async_unpack and self.unpack_stream is not None:
+            from fizgig.krea2.bf16_codec import unpack_block_inplace
+
+            with torch.cuda.stream(self.unpack_stream):
+                self.unpack_stream.wait_event(done)
+                if self._prev_unpack_ev is not None:
+                    self.unpack_stream.wait_event(self._prev_unpack_ev)
+                unpack_block_inplace(dst_flat, src_block, self._scratch)
+                ev_unpack = self.unpack_stream.record_event()
+            self._prev_unpack_ev = ev_unpack
+            self._slot_unpack_ev[slot_id] = ev_unpack
+            return ev_unpack, (ev_a, ev_b)
+        return done, (ev_a, ev_b)
+
+    def submit(self, key, dst_flat: torch.Tensor, src_block, gate_event=None, ctx: str = "fwd"):
+        self._ensure_cpu_stages(src_block.compressed_nbytes)
+        if self.async_unpack and self.unpack_stream is not None:
+            self.ensure_scratch(src_block.scratch_nbytes)
+        else:
+            self._pending_unpack[key] = (dst_flat, src_block)
+        self._futures[key] = self._pool.submit(self._run, dst_flat, src_block, gate_event)
+        dst_flat[:0].zero_()
+
+    def wait(self, key):
+        fut = self._futures.get(key)
+        if fut is None:
+            return None
+        load_event, xfer = fut.result()
+        if self.debug and xfer[0] is not None:
+            self._xfer[key] = xfer
+        return load_event
+
+    def finalize_on_compute(self, key):
+        pending = self._pending_unpack.pop(key, None)
+        if pending is None:
+            return
+        from fizgig.krea2.bf16_codec import unpack_block_inplace
+
+        dst_flat, src_block = pending
+        self.ensure_scratch(src_block.scratch_nbytes)
+        unpack_block_inplace(dst_flat, src_block, self._scratch)
+
+    def discard_pending(self, key):
+        self._pending_unpack.pop(key, None)
+
+    def pop_xfer_timing(self, key):
+        return self._xfer.pop(key, None)
+
+    def _flush(self):
+        for fut in list(self._futures.values()):
+            fut.result()
+
+    def sync(self):
+        self._flush()
+        self.copy_stream.synchronize()
+        if self.unpack_stream is not None:
+            self.unpack_stream.synchronize()
+
+    def reset(self):
+        self.sync()
+        self._futures.clear()
+        self._pending_unpack.clear()
+        self._prev_unpack_ev = None
+        self._slot_unpack_ev.clear()
+        self._xfer.clear()
+        self._cpu_free = [None] * self.num_staging
+
+    def release(self):
+        self.reset()
+        self._cpu_stages = None
+        self._scratch = None
+
+    def __del__(self):
+        pool = getattr(self, "_pool", None)
+        if pool is not None:
+            pool.shutdown(wait=False)
+
+
 class LoRAStreamOffloader:
     """
     H2D-only offloader for training where the base weights are frozen (e.g. LoRA / LoHa / LoKr).
@@ -831,6 +1164,7 @@ class LoRAStreamOffloader:
         ring_size: int = 2,
         use_pinned_memory: bool = True,
         debug: bool = False,
+        bf16_compress: Optional[bool] = None,
     ):
         self.block_type = block_type
         self._blocks = blocks
@@ -840,6 +1174,10 @@ class LoRAStreamOffloader:
         self.use_pinned_memory = use_pinned_memory
         self.supports_backward = supports_backward
         self.forward_only = not supports_backward
+        self.bf16_compress_requested = (
+            bf16_stream_compress_enabled() if bf16_compress is None else bool(bf16_compress)
+        )
+        self._compressed = False
 
         import os
 
@@ -875,8 +1213,9 @@ class LoRAStreamOffloader:
             self.copier = _StagedCopier(device, num_staging=self.B, debug=self.debug)
 
         # ---- runtime state (GPU buffers allocated lazily in prepare_block_devices_before_forward) ----
-        self.cpu_master = {}  # block_idx -> [CPU (pinned) Parameter per swap weight] (views into cpu_flat)
-        self.cpu_flat = {}  # block_idx -> flat (pinned) uint8 CPU tensor backing the masters
+        self.cpu_master = {}  # block_idx -> [CPU (pinned) Parameter per swap weight] (views into cpu_flat or placeholders)
+        self.cpu_flat = {}  # block_idx -> flat (pinned) uint8 CPU tensor backing the masters (uncompressed mode)
+        self.cpu_compressed = {}  # block_idx -> CompressedBlock (lossless BF16 compressed mode)
         self.ring_param = None  # [slot] -> [GPU nn.Parameter per swap weight] (views into ring_flat)
         self.ring_flat = None  # [slot] -> flat uint8 GPU tensor backing the ring params
         self._layout = None  # ([byte offset per swap weight], total bytes) shared by all streaming blocks
@@ -885,6 +1224,10 @@ class LoRAStreamOffloader:
         self._module_cache = {}  # block_idx -> [modules with swap weights]
 
         self._wait_ctx = "fwd"  # context tag for wait/load timing ("fwd" while in the forward loop, "bwd" in hooks)
+        self._wddm_pace = _wddm_pace_enabled() and bool(use_pinned_memory) and self.S > 0
+        self._pace_depth = max(1, int(os.getenv("FIZGIG_WDDM_PACE_DEPTH", "2")))
+        self._fwd_pace_q = []
+        self._bwd_pace_q = []
         if self.debug:
             self._dbg_reset()
 
@@ -892,6 +1235,12 @@ class LoRAStreamOffloader:
         if supports_backward:
             self.remove_handles = []
             for i, block in enumerate(blocks):
+                if self._wddm_pace and self.is_stream[i]:
+                    def _wddm_bwd_pre(_m, _go, _self=self):
+                        while len(_self._bwd_pace_q) >= _self._pace_depth:
+                            _self._bwd_pace_q.pop(0).synchronize()
+                        return None
+                    self.remove_handles.append(block.register_full_backward_pre_hook(_wddm_bwd_pre))
                 hook = self._create_backward_hook(i)
                 if hook is not None:
                     self.remove_handles.append(block.register_full_backward_hook(hook))
@@ -933,6 +1282,7 @@ class LoRAStreamOffloader:
             total = (total + align - 1) // align * align
             offsets.append(total)
             total += w.numel() * w.element_size()
+        total = (total + 3) // 4 * 4  # multiple of 4 bytes (even BF16 element count for pair unpack)
         return offsets, total
 
     def _flat_views(self, flat: torch.Tensor, weights: list[torch.Tensor]) -> list[torch.Tensor]:
@@ -953,6 +1303,8 @@ class LoRAStreamOffloader:
         # evict the slot's current owner: repoint its weights back to the CPU master (no transfer)
         prev = self.in_slot[slot]
         if prev is not None:
+            if hasattr(self.copier, "discard_pending"):
+                self.copier.discard_pending(prev)
             self._bind(prev, self.cpu_master[prev])
 
         # single coalesced H2D copy of the whole block, gated behind the slot's free_event (compute done
@@ -960,7 +1312,10 @@ class LoRAStreamOffloader:
         # counter: safe under gradient checkpointing (weights are re-read at recompute time, and a slot is
         # only overwritten after its free_event); without checkpointing autograd raises a version error
         # instead of silently using stale-saved weights -- which the old per-tensor `.data.copy_` hid.
-        self.copier.submit(blk, self.ring_flat[slot], self.cpu_flat[blk], self.free_event[slot])
+        if self._compressed:
+            self.copier.submit(blk, self.ring_flat[slot], self.cpu_compressed[blk], self.free_event[slot], ctx=ctx)
+        else:
+            self.copier.submit(blk, self.ring_flat[slot], self.cpu_flat[blk], self.free_event[slot])
 
         self._bind(blk, self.ring_param[slot])  # reference swap (no .data trick, no cudaMalloc)
         self.in_slot[slot] = blk
@@ -976,6 +1331,8 @@ class LoRAStreamOffloader:
 
     def set_forward_only(self, forward_only: bool):
         self.copier.sync()
+        self._fwd_pace_ev = None
+        self._bwd_pace_ev = None
         self.forward_only = forward_only
 
     def remove_hooks(self):
@@ -985,10 +1342,171 @@ class LoRAStreamOffloader:
                 handle.remove()
             self.remove_handles = []
 
+    def reattach_backward_hooks(self, blocks: list[nn.Module], *, use_pre_hook: bool = False):
+        """Re-attach backward hooks to a replacement outer block list (e.g. HybridBlock wrappers).
+        When ``use_pre_hook=True``, each streamed block gets a ``full_backward_pre_hook`` to ensure
+        ring weights are resident & unpacked right before its backward ops run, and a post-hook that
+        frees its slot and prefetches ``j - B``."""
+        if not getattr(self, "supports_backward", False):
+            return
+        self.remove_hooks()
+        self.remove_handles = []
+        for i, block in enumerate(blocks):
+            if use_pre_hook:
+                if self.is_stream[i]:
+                    def _pre(_m, _go, _i=i):
+                        if self._wddm_pace:
+                            while len(self._bwd_pace_q) >= self._pace_depth:
+                                self._bwd_pace_q.pop(0).synchronize()
+                        prev_ctx = self._wait_ctx
+                        self._wait_ctx = "bwd"
+                        try:
+                            self.wait_for_block(_i)
+                        finally:
+                            self._wait_ctx = prev_ctx
+                        return None
+
+                    def _post(_m, _gi, _go, _i=i):
+                        j = self.rank[_i]
+                        self.free_event[j % self.B] = torch.cuda.current_stream().record_event()
+                        if j - self.B >= 0:
+                            self._load(j - self.B, (j - self.B) % self.B, "bwd")
+                        if self._wddm_pace and j > 0:
+                            self._bwd_pace_q.append(self.free_event[j % self.B])
+                        return None
+
+                    self.remove_handles.append(block.register_full_backward_pre_hook(_pre))
+                    self.remove_handles.append(block.register_full_backward_hook(_post))
+                continue
+            if self._wddm_pace and self.is_stream[i]:
+                def _wddm_bwd_pre(_m, _go, _self=self):
+                    while len(_self._bwd_pace_q) >= _self._pace_depth:
+                        _self._bwd_pace_q.pop(0).synchronize()
+                    return None
+                self.remove_handles.append(block.register_full_backward_pre_hook(_wddm_bwd_pre))
+            hook = self._create_backward_hook(i)
+            if hook is not None:
+                self.remove_handles.append(block.register_full_backward_hook(hook))
+
+    def release(self):
+        """Restore streaming blocks' Linear weights to their persistent CPU masters and release the GPU ring."""
+        self.remove_hooks()
+        self.copier.sync()
+        if self._compressed and self.cpu_compressed:
+            from fizgig.krea2.bf16_codec import decompress_block_to_cpu
+
+            for blk, comp in self.cpu_compressed.items():
+                flat_cpu = decompress_block_to_cpu(comp)
+                template_weights = [p.data for p in self.cpu_master[blk]]
+                real_params = [
+                    nn.Parameter(view, requires_grad=False)
+                    for view in self._flat_views(flat_cpu, template_weights)
+                ]
+                self._bind(blk, real_params)
+        else:
+            for blk, master in self.cpu_master.items():
+                self._bind(blk, master)
+        if hasattr(self.copier, "release"):
+            self.copier.release()
+        self.in_slot = [None] * self.B
+        self.free_event = [None] * self.B
+        self._fwd_pace_q.clear()
+        self._bwd_pace_q.clear()
+        self.ring_param = None
+        self.ring_flat = None
+        self.cpu_master.clear()
+        self.cpu_flat.clear()
+        self.cpu_compressed.clear()
+        if getattr(self, "_pinned_arena", None) is not None:
+            self._pinned_arena.release()
+            self._pinned_arena = None
+        self._compressed = False
+        self._layout = None
+
     def __del__(self):
         if getattr(self, "supports_backward", False):
             for handle in getattr(self, "remove_handles", []):
                 handle.remove()
+
+    def _alloc_ring(self, template_weights: list[torch.Tensor]):
+        if self.ring_param is None:
+            self.ring_flat = [torch.empty(self._layout[1], dtype=torch.uint8, device=self.device) for _ in range(self.B)]
+            self.ring_param = [
+                [nn.Parameter(view, requires_grad=False) for view in self._flat_views(flat, template_weights)]
+                for flat in self.ring_flat
+            ]
+
+    def _try_enable_bf16_compression(self, first_block_idx: int, mods: list[nn.Module], weights: list[torch.Tensor]) -> bool:
+        """Try to enable bit-exact 4-bit exponent BF16 streaming compression using the first streaming block."""
+        if not self.bf16_compress_requested:
+            return False
+        if not weights or not all(w.dtype == torch.bfloat16 for w in weights):
+            print(f"LoRAStreamOffloader[{self.block_type}]: BF16 compression skipped (non-BF16 base weights)")
+            return False
+        from fizgig.krea2.bf16_codec import (
+            PinnedSlabArena,
+            _is_real_cuda_tensor,
+            compress_bf16_flat,
+            triton_unpack_available,
+            verify_block_roundtrip,
+        )
+
+        is_real_cuda = any(_is_real_cuda_tensor(w) for w in weights)
+        if is_real_cuda and not triton_unpack_available():
+            print(f"LoRAStreamOffloader[{self.block_type}]: BF16 compression skipped (Triton unavailable)")
+            return False
+
+        self._alloc_ring(weights)
+        scratch = self.ring_flat[0]
+        scratch.zero_()
+        for m, view in zip(mods, self._flat_views(scratch, weights)):
+            view.copy_(m.weight.data)
+
+        # Compress block 0 unpinned first so fallback leaves zero pinned memory in CachingHostAllocator.
+        comp = compress_bf16_flat(scratch, pin_memory=False)
+        if comp.compressed_nbytes >= int(comp.raw_nbytes * 0.92):
+            print(
+                f"LoRAStreamOffloader[{self.block_type}]: BF16 compression skipped "
+                f"(ratio {comp.compressed_nbytes / max(1, comp.raw_nbytes):.3f} >= 0.92)"
+            )
+            return False
+
+        scratch_buf = torch.empty(comp.scratch_nbytes, dtype=torch.uint8, device=self.device)
+        tmp_dst = self.ring_flat[1] if self.B >= 2 else torch.empty_like(scratch)
+        try:
+            ok = verify_block_roundtrip(comp, scratch, scratch_buf, tmp_dst)
+        except Exception as e:
+            print(f"LoRAStreamOffloader[{self.block_type}]: BF16 compression verification failed ({e}); falling back")
+            return False
+        finally:
+            del scratch_buf
+            if self.B < 2:
+                del tmp_dst
+
+        if not ok:
+            print(f"LoRAStreamOffloader[{self.block_type}]: BF16 compression round-trip mismatch; falling back")
+            return False
+
+        self._compressed = True
+        self._pinned_arena = None
+        if self.use_pinned_memory:
+            self._pinned_arena = PinnedSlabArena(comp.compressed_nbytes, len(self.stream_idx))
+            dst_pinned = self._pinned_arena.alloc(comp.compressed_nbytes)
+            dst_pinned.copy_(comp.packed)
+            comp.packed = dst_pinned
+            self.copier = _CompressedDirectCopier(self.device, debug=self.debug)
+        else:
+            self.copier = _CompressedStagedCopier(self.device, num_staging=2, debug=self.debug)
+
+        cpu_device = torch.device("cpu")
+        self.cpu_compressed[first_block_idx] = comp
+        placeholders = []
+        for m, w in zip(mods, weights):
+            ph = torch.empty(1, dtype=w.dtype, device=cpu_device).expand(w.shape)
+            m.weight.data = ph  # immediately release old GPU storage even if external refs hold Parameter
+            placeholders.append(m.weight)
+        self.cpu_master[first_block_idx] = placeholders
+        return True
 
     def prepare_block_devices_before_forward(self, blocks: list[nn.Module]):
         if self.S == 0:
@@ -1002,21 +1520,47 @@ class LoRAStreamOffloader:
         for i, b in enumerate(blocks):
             if not self.is_stream[i]:
                 if first_time:
-                    b.to(self.device)  # resident block: buffers + Linear weights on GPU permanently
+                    block_to(b, self.device)  # resident block: buffers + Linear weights on GPU permanently
                     weighs_to_device(b, self.device)
                 continue
 
             if first_time:
                 # move the whole block to device (buffers, norms, bias), then pull the swap weights back to
-                # the CPU into one flat (pinned) buffer per block as the persistent masters
-                b.to(self.device)
+                # the CPU into one flat (pinned) buffer per block as the persistent masters (or compressed chunks)
+                block_to(b, self.device)
                 mods = self._modules(i)
                 weights = [m.weight.data for m in mods]
                 if self._layout is None:
                     self._layout = self._compute_layout(weights)  # first streaming block defines the shared layout
-                flat = torch.empty(self._layout[1], dtype=torch.uint8, device=cpu_device)
+                    if self._try_enable_bf16_compression(i, mods, weights):
+                        continue
+                elif self._compressed:
+                    from fizgig.krea2.bf16_codec import compress_bf16_flat
+
+                    scratch = self.ring_flat[0]
+                    scratch.zero_()
+                    for m, view in zip(mods, self._flat_views(scratch, weights)):
+                        view.copy_(m.weight.data)
+                    arena = getattr(self, "_pinned_arena", None)
+                    self.cpu_compressed[i] = compress_bf16_flat(
+                        scratch,
+                        pin_memory=self.use_pinned_memory,
+                        pin_device=self.device,
+                        allocator=(arena.alloc if arena is not None else None),
+                    )
+                    placeholders = []
+                    for m, w in zip(mods, weights):
+                        ph = torch.empty(1, dtype=w.dtype, device=cpu_device).expand(w.shape)
+                        m.weight.data = ph
+                        placeholders.append(m.weight)
+                    self.cpu_master[i] = placeholders
+                    del weights, mods
+                    continue
+
                 if self.use_pinned_memory:
-                    flat = flat.pin_memory(device=self.device)
+                    flat = torch.empty(self._layout[1], dtype=torch.uint8, device=cpu_device, pin_memory=True)
+                else:
+                    flat = torch.empty(self._layout[1], dtype=torch.uint8, device=cpu_device)
                 master = []
                 for m, view in zip(mods, self._flat_views(flat, weights)):
                     view.copy_(m.weight.data)  # one-time D2H into the flat master
@@ -1041,25 +1585,55 @@ class LoRAStreamOffloader:
                 )
 
         # preallocate the GPU ring (once); copies happen into these flat buffers, never reallocated
-        if self.ring_param is None:
-            template_weights = [p.data for p in template]
-            self.ring_flat = [torch.empty(self._layout[1], dtype=torch.uint8, device=self.device) for _ in range(self.B)]
-            self.ring_param = [
-                [nn.Parameter(view, requires_grad=False) for view in self._flat_views(flat, template_weights)]
-                for flat in self.ring_flat
-            ]
+        self._alloc_ring([p.data for p in template])
+
+        if first_time and self._compressed and self.cpu_compressed:
+            # Flush temporary compression & per-block weight segments before allocating _scratch so
+            # the persistent ~18 MiB scratch buffer doesn't pin a fragmented allocator segment.
+            _clean_memory_on_device(self.device)
+            max_scratch = max(c.scratch_nbytes for c in self.cpu_compressed.values())
+            self.copier.ensure_scratch(max_scratch)
+            raw_gb = sum(c.raw_nbytes for c in self.cpu_compressed.values()) / 1e9
+            comp_gb = sum(c.compressed_nbytes for c in self.cpu_compressed.values()) / 1e9
+            pct = 100.0 * (1.0 - comp_gb / max(1e-9, raw_gb))
+            scratch_mb = max_scratch / (1024**2)
+            arena = getattr(self, "_pinned_arena", None)
+            slab_str = (
+                f", pinned_slabs={arena.total_allocated_bytes / (1024 ** 3):.1f} GiB"
+                if arena is not None and arena.total_allocated_bytes > 0
+                else ""
+            )
+            print(
+                f"LoRAStreamOffloader[{self.block_type}]: lossless BF16 compression ON — "
+                f"{len(self.cpu_compressed)} blocks: {raw_gb:.2f} GB -> {comp_gb:.2f} GB "
+                f"(-{pct:.1f}% PCIe H2D & RAM, pinned={self.use_pinned_memory}{slab_str}, "
+                f"scratch={scratch_mb:.0f} MiB, 1-DMA in-place unpack, bit-exact verified)"
+            )
 
         # reset transfer state and preload the first B streaming blocks. in_slot deliberately survives:
-        # after a completed backward pass the ring already holds ranks 0..B-1, so these loads become
-        # no-op rebinds (see _load) instead of redundant cold-start transfers.
+        # after a completed backward pass (or inference wrap-around) the ring already holds ranks 0..B-1,
+        # so these loads become no-op rebinds (see _load) instead of redundant cold-start transfers.
+        # Ensure any in-flight compressed wrap-around preload is unpacked before reset() clears pending state.
+        self.copier.sync()
+        if hasattr(self.copier, "finalize_on_compute"):
+            for blk in self.in_slot:
+                if blk is not None:
+                    self.copier.finalize_on_compute(blk)
         self.free_event = [None] * self.B
+        self._fwd_pace_q.clear()
+        self._bwd_pace_q.clear()
         self.copier.reset()
         for k in range(self.B):
             self._load(k, k)
             blk = self.stream_idx[k]
-            if self.copier.wait(blk) is None:
+            ev = self.copier.wait(blk)
+            if ev is None:
                 if hasattr(self.copier, "_events"):
                     self.copier._events[blk] = self.copier.copy_stream.record_event()
+            else:
+                torch.cuda.current_stream().wait_event(ev)
+            if hasattr(self.copier, "finalize_on_compute"):
+                self.copier.finalize_on_compute(blk)
 
         _synchronize_device(self.device)
         _clean_memory_on_device(self.device)
@@ -1068,8 +1642,14 @@ class LoRAStreamOffloader:
         if self.S == 0 or not self.is_stream[block_idx]:
             return
         ctx = self._wait_ctx
-        if self.debug and ctx == "fwd" and block_idx == self.stream_idx[0]:
-            self._dbg_boundary()  # a forward pass is starting -> finalize the previous step's stats
+        if ctx == "fwd" and block_idx == self.stream_idx[0]:
+            self._fwd_pace_q.clear()
+            self._bwd_pace_q.clear()
+            if self.debug:
+                self._dbg_boundary()  # a forward pass is starting -> finalize the previous step's stats
+        elif self._wddm_pace and ctx == "fwd":
+            while len(self._fwd_pace_q) >= self._pace_depth:
+                self._fwd_pace_q.pop(0).synchronize()
         j = self.rank[block_idx]
         slot = j % self.B
         if self.in_slot[slot] != block_idx:
@@ -1079,13 +1659,24 @@ class LoRAStreamOffloader:
             self._load(j, slot, ctx)
         ev = self.copier.wait(block_idx)
         if ev is None:
-            # Fallback: ensure compute stream is fully synced with any in-flight DMA on copy_stream
+            # Fallback: ensure compute stream is fully synced with any in-flight DMA
             torch.cuda.current_stream().wait_stream(self.copier.copy_stream)
+            if hasattr(self.copier, "finalize_on_compute"):
+                self.copier.finalize_on_compute(block_idx)
             return
         if not self.debug:
-            torch.cuda.current_stream().wait_event(ev)  # compute waits for H2D (GPU-side, does not block CPU)
+            if self._wddm_pace and not ev.query():
+                # On Windows WDDM, GPU-side wait_event(ev) on an in-flight copy_stream event stalls
+                # compute until the entire queued H2D tail on copy_stream drains (+35-55 ms freeze).
+                # Host-side ev.synchronize() wakes as soon as THIS block's DMA finishes, letting
+                # compute launch immediately while subsequent prefetches keep streaming on copy_stream.
+                ev.synchronize()
+            else:
+                torch.cuda.current_stream().wait_event(ev)  # compute waits for H2D (GPU-side, does not block CPU)
+            if hasattr(self.copier, "finalize_on_compute"):
+                self.copier.finalize_on_compute(block_idx)
             return
-        # debug: measure the actual GPU stall (idle time the compute stream spends on wait_event)
+        # debug: measure the actual GPU stall (idle time the compute stream spends on wait_event + unpack)
         s = torch.cuda.current_stream()
         c = self._cur[ctx]
         c["waits"] += 1
@@ -1095,6 +1686,8 @@ class LoRAStreamOffloader:
         ev_b = torch.cuda.Event(enable_timing=True)
         ev_a.record(s)
         s.wait_event(ev)
+        if hasattr(self.copier, "finalize_on_compute"):
+            self.copier.finalize_on_compute(block_idx)
         ev_b.record(s)
         c["stall_ev"].append((ev_a, ev_b))
         # staged copier records its transfer-timing events on the worker thread, so they only become
@@ -1102,6 +1695,19 @@ class LoRAStreamOffloader:
         xfer = self.copier.pop_xfer_timing(block_idx)
         if xfer is not None:
             c["xfer_ev"].append(xfer)
+
+    def ensure_block_resident(self, block_idx: int):
+        """Self-heal an evicted streaming block before checkpoint recompute (e.g. multi-graph batches)."""
+        if self.S == 0 or not self.is_stream[block_idx]:
+            return
+        slot = self.rank[block_idx] % self.B
+        if self.in_slot[slot] != block_idx:
+            prev_ctx = self._wait_ctx
+            self._wait_ctx = "bwd"
+            try:
+                self.wait_for_block(block_idx)
+            finally:
+                self._wait_ctx = prev_ctx
 
     def submit_move_blocks_forward(self, blocks: list[nn.Module], block_idx: int):
         # consumed block_idx in the forward pass: free its slot and prefetch the block B streaming-slots ahead
@@ -1118,6 +1724,8 @@ class LoRAStreamOffloader:
             # blocks and the output layers, instead of stalling at the start of the next pass (self-heal).
             for k in range(self.B):
                 self._load(k, k, "fwd")
+        if self._wddm_pace and j + 1 < self.S:
+            self._fwd_pace_q.append(self.free_event[j % self.B])
 
     def _create_backward_hook(self, block_index: int):
         prefetch = self.is_stream[block_index]
@@ -1136,6 +1744,8 @@ class LoRAStreamOffloader:
                     self._wait_ctx = "bwd"
                     self.wait_for_block(self.stream_idx[j - 1])
                     self._wait_ctx = "fwd"
+                if self._wddm_pace and j > 0:
+                    self._bwd_pace_q.append(self.free_event[j % self.B])
             elif wait_prev:
                 self._wait_ctx = "bwd"
                 self.wait_for_block(block_index - 1)  # ensure the next block to run is ready
