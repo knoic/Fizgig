@@ -31,3 +31,14 @@ def test_metadata_closure_reads_only_bound_names():
     md = next(n for n in ast.walk(tf) if isinstance(n, ast.FunctionDef) and n.name == "metadata")
     used = {n.id for n in ast.walk(md) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
     assert not (used - bound - mod)
+
+
+def test_previews_and_maps_clear_grads_without_moving_step_zero_grad():
+    src = inspect.getsource(T.train_family)
+    pv = src[src.index("def previews(epoch):"):src.index("def _previews(epoch):")]
+    assert "optimizer.zero_grad(set_to_none=True)" in pv
+    assert pv.index("optimizer.zero_grad(set_to_none=True)") < pv.index("_previews(epoch)")
+    loop = src[src.index("loss, _info = driver.training_loss("):src.index("pending += 1")]
+    assert "optimizer.zero_grad(set_to_none=True)" in loop
+    tail = src[src.index("# epoch-end work:"):src.index("maps.capture(done,")]
+    assert "optimizer.zero_grad(set_to_none=True)" in tail
