@@ -109,6 +109,22 @@ class VAEMemoryChecks(unittest.TestCase):
                 self.assertEqual(image.shape, (1, 3, 5, 24, 24))
                 self.assertTrue(all(c.kwargs["feat_cache"] is not None for c in enc.call_args_list + dec.call_args_list))
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required to check CPU offload of Krea 2 VAE")
+    def test_decode_returns_vae_to_cpu_unless_resident(self):
+        from fizgig.krea2.driver import Krea2Driver
+
+        drv = Krea2Driver()
+        drv._vae_device = torch.device("cuda")
+        vae = self.vae.to(torch.bfloat16)
+        vae.latents_mean, vae.latents_std = [0.0, 0.0], [1.0, 1.0]
+        z = torch.randn(1, 2, 1, 8, 8)
+        drv.decode(vae, z, 32, 32)
+        self.assertEqual(next(vae.parameters()).device.type, "cpu")
+        drv.keep_vae_resident = True
+        drv.decode(vae, z, 32, 32)
+        self.assertEqual(next(vae.parameters()).device.type, "cuda")
+        vae.to("cpu")
+
 
 if __name__ == "__main__":
     unittest.main()

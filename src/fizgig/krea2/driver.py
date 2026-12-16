@@ -33,6 +33,54 @@ def _mu(num_img_tokens):
     return m * num_img_tokens + (0.5 - m * 256)
 
 
+class _PinnedH2DStager:
+    """Tiny 2-slot pinned CPU staging buffer (2 x 4 MiB) for per-step input/control tensors
+    (noise, t, keep, loss_mask, trimmed text) so H2D uses ``non_blocking=True`` with zero
+    blocking pageable-memory ``cudaStreamSynchronize`` calls and zero allocator churn."""
+
+    def __init__(self, slot_bytes: int = 4 * 1024 * 1024):
+        self._slot_bytes = int(slot_bytes)
+        self._bufs = None
+        self._evs = [None, None]
+        self._slot = 0
+        self._pos = 0
+
+    def to_device(self, tensor: torch.Tensor, device: torch.device, dtype=None) -> torch.Tensor:
+        if device.type != "cuda" or tensor.device.type != "cpu":
+            return tensor.to(device=device, dtype=dtype) if dtype is not None else tensor.to(device=device)
+        src = tensor if (dtype is None or tensor.dtype == dtype) else tensor.to(dtype=dtype)
+        if not src.is_contiguous():
+            src = src.contiguous()
+        nbytes = src.numel() * src.element_size()
+        if nbytes == 0 or nbytes > self._slot_bytes:
+            return src.to(device=device)
+        if self._bufs is None:
+            try:
+                self._bufs = [
+                    torch.empty(self._slot_bytes, dtype=torch.uint8, device="cpu", pin_memory=True),
+                    torch.empty(self._slot_bytes, dtype=torch.uint8, device="cpu", pin_memory=True),
+                ]
+            except RuntimeError:
+                self._slot_bytes = 0
+                return src.to(device=device)
+        need = (nbytes + 63) & ~63
+        if self._pos + need > self._slot_bytes:
+            self._evs[self._slot] = torch.cuda.current_stream(device).record_event()
+            self._slot ^= 1
+            ev = self._evs[self._slot]
+            if ev is not None and not ev.query():
+                ev.synchronize()
+            self._evs[self._slot] = None
+            self._pos = 0
+        stage_u8 = self._bufs[self._slot][self._pos : self._pos + nbytes]
+        self._pos += need
+        stage = stage_u8.view(src.dtype).view(src.shape)
+        stage.copy_(src)
+        dst = torch.empty(src.shape, dtype=src.dtype, device=device)
+        dst.copy_(stage, non_blocking=True)
+        return dst
+
+
 class Krea2Driver(FamilyDriver):
 
     # INT8 scales computed in bf16, exactly as the original trainer's apply_int8_training quantises Krea 2 - so a
@@ -55,20 +103,97 @@ class Krea2Driver(FamilyDriver):
     def compile_targets(self, dit):
         return dit.blocks
 
+    @staticmethod
+    def _compile_txtfusion_layerwise(dit):
+        """Compile TextFusionTransformer's unmasked layerwise blocks (input shape (B*L_txt, L, D),
+        no attention mask / no uniform_seqlen) with dim-0 dynamic so caption length never triggers recompiles."""
+        tf = getattr(dit, "txtfusion", None)
+        blocks = getattr(tf, "layerwise_blocks", None)
+        if not blocks:
+            return
+        import torch
+        def _batch_dyn(_m, args):
+            x = args[0] if args else None
+            if torch.is_tensor(x) and x.dim() == 3:
+                torch._dynamo.maybe_mark_dynamic(x, 0)
+        for i, blk in enumerate(blocks):
+            if not isinstance(blk, torch._dynamo.eval_frame.OptimizedModule):
+                c = torch.compile(blk, fullgraph=True)
+                c.register_forward_pre_hook(_batch_dyn)
+                blocks[i] = c
+
+    def setup_hybrid_act_offload(
+        self,
+        dit,
+        *,
+        max_seq_len: int,
+        batch_size: int = 1,
+        want_compile: bool = False,
+        blocks_to_swap: int = 0,
+        upcoming_vram_gb: float = 0.0,
+        swiglu_act_offload: bool = False,
+        unckpt_tail_blocks: str = "0",
+        act_offload_4bit: bool = False,
+    ):
+        """Enable decoupled Krea 2 BF16 activation management (ring-safe Linears + optional async
+        SwiGLU full-duplex PCIe offload + optional 4-bit lossless compression & selective Attention
+        offload + optional uncheckpointed tail blocks in VRAM)."""
+        from fizgig.krea2.act_offloading import (
+            apply_krea2_hybrid_act_offload,
+            krea2_act_offload_enabled,
+        )
+        if not krea2_act_offload_enabled(
+            swiglu_act_offload=swiglu_act_offload,
+            unckpt_tail_blocks=unckpt_tail_blocks,
+            act_offload_4bit=act_offload_4bit,
+        ):
+            return None
+        compiled = False
+        if want_compile:
+            from fizgig.families.compile import ready_to_compile
+            compiled = ready_to_compile(blocks_to_swap, False, allow_stream_swap=True)
+        plan = apply_krea2_hybrid_act_offload(
+            dit,
+            max_seq_len=max_seq_len,
+            batch_size=batch_size,
+            compiled=compiled,
+            fullgraph=True,
+            upcoming_vram_gb=upcoming_vram_gb,
+            swiglu_act_offload=swiglu_act_offload,
+            unckpt_tail_blocks=unckpt_tail_blocks,
+            act_offload_4bit=act_offload_4bit,
+        )
+        if plan is not None and compiled:
+            from fizgig.krea2 import attention as _attn
+            _attn.COMPILED_BLOCKS = True
+            self._compile_txtfusion_layerwise(dit)
+        return plan
+
     def compile_blocks(self, dit, boundary="inside", blocks_to_swap=0):
         """The shared compile, then the attention stops trimming to each sequence's own length (it would recompile
         every block for every new length; krea2/attention.py COMPILED_BLOCKS). Under LoRAStreamOffloader (send-only
         swap), base weights stay in fixed GPU ring slots, so compiling with checkpoint outside is safe."""
+        import torch
+        from fizgig.krea2 import attention as _attn
+        if getattr(dit, "_hybrid_act_plan", None) is not None:
+            if any(
+                isinstance(getattr(b, attr, None), torch._dynamo.eval_frame.OptimizedModule)
+                for b in self.compile_targets(dit)
+                for attr in ("block", "_full", "_attn", "_mlp")
+            ):
+                _attn.COMPILED_BLOCKS = True
+            return
         from fizgig.krea2.offloading import LoRAStreamOffloader
         stream_swap = blocks_to_swap > 0 and isinstance(getattr(dit, "offloader", None), LoRAStreamOffloader)
         super().compile_blocks(dit, boundary=("outside" if stream_swap else boundary),
                                blocks_to_swap=blocks_to_swap, allow_stream_swap=stream_swap)
-        import torch
-        from fizgig.krea2 import attention as _attn
+        if stream_swap and getattr(dit.offloader, "supports_backward", False) and hasattr(dit.offloader, "reattach_backward_hooks"):
+            dit.offloader.reattach_backward_hooks(list(dit.blocks), use_pre_hook=True)
         if any(isinstance(b, torch._dynamo.eval_frame.OptimizedModule)
                or isinstance(getattr(b, "block", None), torch._dynamo.eval_frame.OptimizedModule)
                for b in self.compile_targets(dit)):
             _attn.COMPILED_BLOCKS = True
+            self._compile_txtfusion_layerwise(dit)
 
     def compile_plan(self, mode, total_steps, precision, blocks_to_swap, mp=0.25):
         """Krea 2's own measured rule (utils/capabilities: should_compile / compile_boundary) - its compiled-memory
@@ -121,8 +246,8 @@ class Krea2Driver(FamilyDriver):
     def max_blocks_to_swap(self, dit=None):
         return (len(dit.blocks) if dit is not None else self.description.n_blocks) - 2
 
-    def enable_block_swap(self, dit, num_blocks, device, supports_backward=True, send_only=False, ring_size=2, use_pinned_memory=None, fast_lora_stream=None, h2d_only=None):
-        from fizgig.krea2.offloading import BlockSwapConfig
+    def enable_block_swap(self, dit, num_blocks, device, supports_backward=True, send_only=False, ring_size=2, use_pinned_memory=None, fast_lora_stream=None, h2d_only=None, bf16_compress=None):
+        from fizgig.krea2.offloading import BlockSwapConfig, bf16_stream_compress_enabled
         from fizgig.families.quant import pin_swap_ok
         # LoRAStreamOffloader requires frozen base weights: enable H2D-only streaming with double-buffered ring when opted in
         is_frozen = not any(p.requires_grad for p in dit.parameters())
@@ -135,10 +260,18 @@ class Krea2Driver(FamilyDriver):
         cpu_weights = getattr(dit, "_cpu_weight_masters", None) if not supports_backward else None
         gb = sum(p.numel() * p.element_size() for b in dit.blocks[len(dit.blocks) - num_blocks:]
                  for p in (*b.parameters(), *b.buffers())) / 1e9
-        pinned = (cpu_weights is None and pin_swap_ok(gb)) if use_pinned_memory is None else bool(use_pinned_memory)
+        use_bf16_comp = (
+            use_h2d
+            and (bf16_stream_compress_enabled() if bf16_compress is None else bool(bf16_compress))
+            and not getattr(dit, "_int8_quantized", False)
+            and not getattr(dit, "_nf4_quantized", False)
+        )
+        pin_gb = gb * 0.76 if use_bf16_comp else gb
+        pinned = (cpu_weights is None and pin_swap_ok(pin_gb)) if use_pinned_memory is None else bool(use_pinned_memory)
         if cpu_weights is None:
             logging.getLogger(__name__).info(
-                "[block swap] %d blocks (%.1f GB) %s", num_blocks, gb,
+                "[block swap] %d blocks (%.1f GB%s) %s", num_blocks, gb,
+                f", ~{pin_gb:.1f} GB compressed" if use_bf16_comp else "",
                 "in pinned RAM" if pinned else "in ordinary RAM")
         dit.enable_block_swap(
             num_blocks,
@@ -149,12 +282,16 @@ class Krea2Driver(FamilyDriver):
                 ring_size=ring_size,
                 use_pinned_memory=pinned,
                 cpu_weights=cpu_weights,
+                bf16_compress=bf16_compress,
             ),
         )
         dit.move_to_device_except_swap_blocks(torch.device(device))
         dit.switch_block_swap_for_training()
 
     def block_swap_mode(self, dit, inference):
+        act_off = getattr(dit, "_act_offloader", None)
+        if act_off is not None:
+            act_off.reset_step_state()
         if inference:
             dit.switch_block_swap_for_inference()
         else:
@@ -162,6 +299,7 @@ class Krea2Driver(FamilyDriver):
 
     def load_vae(self, path, device):
         from fizgig.krea2.vae_loader import load_vae
+        self._vae_device = torch.device(device)
         vae = load_vae(path, input_channels=3, device=device, disable_mmap=True)
         return vae.to(device)
 
@@ -197,10 +335,19 @@ class Krea2Driver(FamilyDriver):
     # ---- encoding (the original's caching.py, per item) -----------------------------------------
     @torch.no_grad()
     def encode_images(self, vae, images):
-        x = torch.stack([torch.from_numpy(np.ascontiguousarray(a[..., :3])) for a in images])
-        x = x.permute(0, 3, 1, 2).unsqueeze(2) / 127.5 - 1.0                      # (B, C, 1, H, W)
-        z = vae.encode_pixels_to_latents(x.to(vae.device, dtype=vae.dtype))
-        return [(zi.squeeze(1) if zi.dim() == 4 else zi).cpu() for zi in z]
+        target = getattr(self, "_vae_device", None)
+        if target is not None and hasattr(vae, "to") and getattr(vae, "device", target) != target:
+            vae.to(target)
+        try:
+            x = torch.stack([torch.from_numpy(np.ascontiguousarray(a[..., :3])) for a in images])
+            x = x.permute(0, 3, 1, 2).unsqueeze(2) / 127.5 - 1.0                      # (B, C, 1, H, W)
+            z = vae.encode_pixels_to_latents(x.to(vae.device, dtype=vae.dtype))
+            return [(zi.squeeze(1) if zi.dim() == 4 else zi).cpu() for zi in z]
+        finally:
+            if not self.keep_vae_resident and target is not None and target.type != "cpu" and hasattr(vae, "to"):
+                vae.to("cpu")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
     @torch.no_grad()
     def encode_text(self, te, captions):
@@ -222,6 +369,38 @@ class Krea2Driver(FamilyDriver):
         return out
 
     # ---- training -------------------------------------------------------------------------------
+    def _h2d(self, tensor: torch.Tensor, device, dtype=None) -> torch.Tensor:
+        dev = torch.device(device) if not isinstance(device, torch.device) else device
+        if dev.type != "cuda" or tensor.device.type != "cpu":
+            return tensor.to(device=dev, dtype=dtype) if dtype is not None else tensor.to(device=dev)
+        stager = getattr(self, "_h2d_stager", None)
+        if stager is None:
+            stager = _PinnedH2DStager()
+            self._h2d_stager = stager
+        return stager.to_device(tensor, dev, dtype=dtype)
+
+    def batch_cond(self, batch: dict, device) -> dict:
+        """Keep cached CPU text conditioning on CPU until ``_text_with_lens`` trims interior
+        padding and computes exact valid lengths on CPU — avoids copying dead 512-token padding
+        slots over PCIe and eliminates GPU ``aten::nonzero`` / ``.item()`` stream syncs."""
+        return {k[len("cond__"):]: v for k, v in batch.items() if k.startswith("cond__")}
+
+    def stack_conds(self, conds: list):
+        """Stack batch-1 conditioning dicts; align devices if caption dropout placed an uncond
+        tensor on GPU alongside CPU-resident cached entries."""
+        keys = list(conds[0])
+        if any(list(c) != keys for c in conds):
+            return None
+        out = {}
+        for k in keys:
+            vs = [c[k] for c in conds]
+            if not all(torch.is_tensor(v) and v.shape == vs[0].shape for v in vs):
+                return None
+            if len({v.device for v in vs}) > 1:
+                vs = [v.cpu() if v.is_cuda else v for v in vs]
+            out[k] = torch.cat(vs)
+        return out
+
     @staticmethod
     def _sample_t(num_img_tokens, generator, min_t=0.0, max_t=1.0):
         """sample_krea2_timesteps: logit-normal base, shift exp(mu), rescaled INTO the window (never clamped)."""
@@ -234,12 +413,27 @@ class Krea2Driver(FamilyDriver):
         return t
 
     @staticmethod
-    def _text(cond, device):
+    def _text_with_lens(cond, device, *, h2d=None):
         from fizgig.krea2.sampling import gather_valid_text
         h, m = cond["hidden_states"], cond["attention_mask"]
         if h.dim() == 3:                      # one caption as encoded (previews); training batches carry a batch dim
             h, m = h[None], m[None]
-        return gather_valid_text(h.to(device=device, dtype=DTYPE), m.to(device).bool())
+        if h.device.type == "cpu" and m.device.type == "cpu":
+            # Trim interior padding on CPU so only valid (+ alignment pad) tokens cross PCIe,
+            # and return exact Python valid lengths so AttentionParams / DiT never sync GPU->CPU.
+            txt_cpu, mask_cpu, valid_lens = gather_valid_text(h, m.bool(), return_lens=True)
+            if h2d is not None:
+                return h2d(txt_cpu, device, DTYPE), h2d(mask_cpu, device), valid_lens
+            if txt_cpu.dtype != DTYPE:
+                txt_cpu = txt_cpu.to(dtype=DTYPE)
+            return txt_cpu.to(device=device), mask_cpu.to(device=device), valid_lens
+        txt, txtmask = gather_valid_text(h.to(device=device, dtype=DTYPE), m.to(device).bool())
+        return txt, txtmask, None
+
+    @staticmethod
+    def _text(cond, device):
+        txt, txtmask, _ = Krea2Driver._text_with_lens(cond, device)
+        return txt, txtmask
 
     def _forward(self, dit, noised, t, cond, keep=None):
         """The DiT's velocity for a noised latent (B, 16, h, w) at t (B,), image tokens only. keep (Background kept,
@@ -247,7 +441,7 @@ class Krea2Driver(FamilyDriver):
         its own position - and the result is those tokens' rows."""
         from fizgig.krea2.sampling import prepare
         device = noised.device
-        txt, txtmask = self._text(cond, device)
+        txt, txtmask, txt_lens = self._text_with_lens(cond, device, h2d=self._h2d)
         img, pos, mask = prepare(noised, txt.shape[1], dit.config.patch, txtmask)
         if keep is not None:
             n = img.shape[1]
@@ -255,7 +449,7 @@ class Krea2Driver(FamilyDriver):
             pos = torch.cat((pos[:, :n][:, keep], pos[:, n:]), dim=1)
             mask = torch.cat((mask[:, :n][:, keep], mask[:, n:]), dim=1)
         with torch.autocast(device_type=device.type, dtype=DTYPE):
-            return dit(img=img, context=txt, t=t.to(DTYPE), pos=pos, mask=mask)
+            return dit(img=img, context=txt, t=t.to(DTYPE), pos=pos, mask=mask, txt_seqlens=txt_lens)
 
     def loss_at(self, dit, latents, noise, t, cond, *, diff_ref=None, diff_weight=0.0, loss_mask=None, prior=None,
                 per=False, keep=None):
@@ -266,18 +460,22 @@ class Krea2Driver(FamilyDriver):
         from fizgig.krea2.sampling import patchify_block
         patch = dit.config.patch
         latent = latents.to(dtype=DTYPE)
-        noise = noise.to(device=latent.device, dtype=DTYPE)
-        t = t.to(latent.device)
+        noise = self._h2d(noise, latent.device, DTYPE)
+        t = self._h2d(t, latent.device)
         t_ = t.view(-1, 1, 1, 1).to(DTYPE)
         noised = (1.0 - t_) * latent + t_ * noise
         target, _, _ = patchify_block(noise - latent, patch)
         if keep is not None:
             target = target[:, keep]
-        base = prior_base(prior, loss_mask, lambda: self._forward(dit, noised, t, cond, keep))
+        # Move any CPU-resident mask / diff_ref to GPU BEFORE self._forward() via pinned non-blocking
+        # staging so H2D never triggers a blocking cudaStreamSynchronize.
+        loss_mask_dev = self._h2d(loss_mask, latent.device, torch.float32) if loss_mask is not None else None
+        diff_ref_dev = self._h2d(diff_ref, latent.device, DTYPE) if (diff_ref is not None and diff_weight > 0.0) else None
+        base = prior_base(prior, loss_mask_dev, lambda: self._forward(dit, noised, t, cond, keep))
         pred = self._forward(dit, noised, t, cond, keep)
         w = None
-        if diff_ref is not None and diff_weight > 0.0:
-            d, _, _ = patchify_block((latent - diff_ref.to(device=latent.device, dtype=DTYPE)).abs(), patch)
+        if diff_ref_dev is not None:
+            d, _, _ = patchify_block((latent - diff_ref_dev).abs(), patch)
             d = d.float().mean(dim=-1)
             dm = d.mean(dim=1, keepdim=True)
             r = (d / dm.clamp_min(1e-8)).clamp(max=8.0)
@@ -285,8 +483,8 @@ class Krea2Driver(FamilyDriver):
             w = w / w.mean(dim=1, keepdim=True).clamp_min(1e-8)
             w = torch.where(dm > 1e-6, w, torch.ones_like(w))      # identical pair: uniform, never all-zero
         mw = None
-        if loss_mask is not None:                                  # a token's weight: its patch's average
-            mw = patchify_block(loss_mask.to(latent.device).float(), patch)[0].mean(dim=-1)
+        if loss_mask_dev is not None:                              # a token's weight: its patch's average
+            mw = patchify_block(loss_mask_dev, patch)[0].mean(dim=-1)
             if keep is not None:
                 mw = mw[:, keep]
         if per:
@@ -311,10 +509,16 @@ class Krea2Driver(FamilyDriver):
         frac = thinning.wanted(self, loss_mask, refs, diff_ref, latents.shape[0])
         if frac is not None:                                       # Background kept: part of the background left out
             text_len = int(cond["attention_mask"].bool().sum())
-            keep = thinning.kept_tokens(self, logging.getLogger(__name__), loss_mask.float().to(latents.device), patch,
+            # Run token thinning on CPU when loss_mask is on CPU (eliminates 4 GPU .item()/nonzero
+            # stream syncs with bit-exact identical token indices and CPU RNG draw), then copy keep once.
+            mw_thin = loss_mask.to(dtype=torch.float32)
+            keep = thinning.kept_tokens(self, logging.getLogger(__name__), mw_thin, patch,
                                         text_len, generator, frac)
+            if keep is not None and keep.device != latents.device:
+                keep = self._h2d(keep, latents.device)
+        loss_mask_dev = self._h2d(loss_mask, latents.device, torch.float32) if loss_mask is not None else None
         loss = self.loss_at(dit, latents, noise, t, cond, diff_ref=diff_ref, diff_weight=diff_weight,
-                            loss_mask=loss_mask, prior=prior, keep=keep)
+                            loss_mask=loss_mask_dev, prior=prior, keep=keep)
         return loss, {"t": float(t.mean())}
 
     def training_loss_batch(self, dit, latents, cond, generator, *, min_t=0.0, max_t=1.0, loss_mask=None):
@@ -416,6 +620,10 @@ class Krea2Driver(FamilyDriver):
     def decode(self, vae, latents, width, height):
         from PIL import Image
         dev = next(vae.parameters()).device
+        target = getattr(self, "_vae_device", None)
+        if dev.type == "cpu" and target is not None and target.type != "cpu" and hasattr(vae, "to"):
+            vae.to(target)
+            dev = target
         logging.getLogger(__name__).debug("Krea 2 VAE decoding: %dx%d, dtype=%s, tiled=%s",
                                         width, height, next(vae.parameters()).dtype, vae.use_tiling)
         latents = latents.to(dev, torch.bfloat16)
@@ -439,6 +647,10 @@ class Krea2Driver(FamilyDriver):
                     vae.disable_tiling()
         finally:
             vae.clear_cache()
+            if not self.keep_vae_resident and target is not None and target.type != "cpu" and hasattr(vae, "to"):
+                vae.to("cpu")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
         arr = (pixels[0].float().permute(1, 2, 0).clamp(0, 1) * 255.0).byte().cpu().numpy()
         logging.getLogger(__name__).debug("Krea 2 image complete: %dx%d", width, height)
         return Image.fromarray(arr)

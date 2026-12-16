@@ -85,6 +85,32 @@ def note_shape(seqlen) -> None:
         _seen_shapes.add(int(seqlen))
 
 
+_PREF_CUDNN: bool | None = None
+
+
+def _read_pref_cudnn() -> bool:
+    try:
+        from fizgig.user_data import pref
+
+        return pref("cudnn_training_sdpa", "0").strip() in ("1", "True", "true")
+    except Exception:
+        return False
+
+
+def _training_choice() -> str:
+    """Whether training steps use PyTorch's default SDPA ("auto") or cuDNN ("cudnn") — Preferences >
+    cudnn_training_sdpa turns cuDNN on, and FIZGIG_SDPA_BACKEND wins over it. Never opens prefs.json inside
+    a torch.compile trace (prime() resolves _PREF_CUDNN ahead of compilation)."""
+    env = os.environ.get("FIZGIG_SDPA_BACKEND", "").strip().lower()
+    if env:
+        return env
+    if _PREF_CUDNN is not None:
+        return "cudnn" if _PREF_CUDNN else "auto"
+    if not torch.compiler.is_compiling():
+        return "cudnn" if _read_pref_cudnn() else "auto"
+    return "auto"
+
+
 def consider_training_backend(steps_remaining: int):
     """Turn cuDNN on for the rest of a training run once it will pay for itself.
 
@@ -97,7 +123,7 @@ def consider_training_backend(steps_remaining: int):
         logger.debug("[attention] backend unchanged (%s)",
                      "already switched" if _training_cudnn else "no shapes recorded")
         return None
-    if os.environ.get("FIZGIG_SDPA_BACKEND", "auto").lower() in ("default", "off", "none"):
+    if _training_choice() in ("default", "off", "none", "cudnn"):
         return None       # explicitly overridden — do not second-guess the user
     needed = len(_seen_shapes) * _STEPS_PER_SHAPE * _MARGIN
     if steps_remaining >= needed:
@@ -118,7 +144,7 @@ def masked_ctx(mask):
     # quadratic-memory math fallback even when ROCm has a usable fused kernel.
     if torch.version.hip:
         return contextlib.nullcontext()
-    if mask is None or not mask.is_cuda or os.environ.get("FIZGIG_SDPA_BACKEND", "auto").lower() in ("default", "off", "none"):
+    if mask is None or not mask.is_cuda or _training_choice() in ("default", "off", "none"):
         return sdpa_backend_ctx()
     from torch.nn.attention import SDPBackend, sdpa_kernel
     return sdpa_kernel([SDPBackend.CUDNN_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH], set_priority=True)
@@ -128,7 +154,7 @@ def sdpa_backend_ctx():
     """cuDNN SDPA for inference; PyTorch's default when gradients are being recorded."""
     if torch.version.hip:
         return contextlib.nullcontext()
-    choice = os.environ.get("FIZGIG_SDPA_BACKEND", "auto").lower()
+    choice = _training_choice()
     if choice in ("default", "off", "none"):
         return contextlib.nullcontext()
     # Training pays cuDNN's per-shape planning cost up front, so it only wins on runs long enough
@@ -150,7 +176,8 @@ def prime() -> None:
     after the epoch-boundary backend flip — the probe (device alloc + global write +
     logging) sits inside the traced graph and fullgraph=True raises on it. Compile
     paths call this first so the global is settled before any tracing."""
-    global _SDPA_CTX
+    global _SDPA_CTX, _PREF_CUDNN
+    _PREF_CUDNN = _read_pref_cudnn()
     if _SDPA_CTX is None:
         _init_ctx()
 

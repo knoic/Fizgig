@@ -303,8 +303,9 @@ class SingleStreamBlock(nn.Module):
 
     def forward(self, x: Tensor, vec: Tensor, freqs: Tensor, attn_params: AttentionParams | None = None) -> Tensor:
         prescale, preshift, pregate, postscale, postshift, postgate = self.mod(vec)
-        x = x + pregate * self.attn((1 + prescale) * self.prenorm(x) + preshift, freqs, attn_params)
-        x = x + postgate * self.mlp((1 + postscale) * self.postnorm(x) + postshift)
+        from fizgig.krea2.act_offloading import fused_rmsnorm_mod
+        x = x + pregate * self.attn(fused_rmsnorm_mod(x, self.prenorm, prescale, preshift), freqs, attn_params)
+        x = x + postgate * self.mlp(fused_rmsnorm_mod(x, self.postnorm, postscale, postshift))
 
         return x
 
@@ -449,6 +450,8 @@ class SingleStreamDiT(nn.Module):
         t: Tensor,
         pos: Tensor,
         mask: Tensor | None = None,
+        *,
+        txt_seqlens: tuple[int, ...] | list[int] | None = None,
     ) -> Tensor:
         img = self.first(img)
         t = self.tmlp(temb(t, self.config.tdim, device=img.device, dtype=img.dtype))
@@ -470,7 +473,9 @@ class SingleStreamDiT(nn.Module):
         # ~2% relative, while the equivalent padding of the COMBINED sequence is bit-exact. That
         # is unexplained and the change was reverted — see docs/PERF_ROADMAP.md.
         txt_attn_params_nomask = AttentionParams.create_attention_params_from_mask(self.attn_mode, self.split_attn, 0, None)
-        txt_attn_params = AttentionParams.create_attention_params_from_mask(self.attn_mode, self.split_attn, 0, txtmask)
+        txt_attn_params = AttentionParams.create_attention_params_from_mask(
+            self.attn_mode, self.split_attn, 0, txtmask, seqlens_cpu=txt_seqlens
+        )
         context = self.txtfusion(context, txt_attn_params_nomask, txt_attn_params)
         context = self.txtmlp(context)
 
@@ -492,9 +497,15 @@ class SingleStreamDiT(nn.Module):
             # Pre-trim to the uniform valid length BEFORE entering the compiled blocks so AttentionParams
             # carries no Python int lengths (which Dynamo guards as constants and recompiles per caption length)
             # and blocks skip MLP/QKV/RMSNorm/RoPE work on the dead padding tail.
-            seqlens = txtmask.sum(dim=1) + imglen
-            if bool(torch.all(seqlens == seqlens[0])):
-                valid = int(seqlens[0])
+            if txt_seqlens is not None:
+                seqlens_cpu = [int(s) + imglen for s in txt_seqlens]
+                is_uniform = len(seqlens_cpu) > 0 and all(s == seqlens_cpu[0] for s in seqlens_cpu)
+                valid = seqlens_cpu[0] if is_uniform else None
+            else:
+                seqlens = txtmask.sum(dim=1) + imglen
+                is_uniform = bool(torch.all(seqlens == seqlens[0]))
+                valid = int(seqlens[0]) if is_uniform else None
+            if is_uniform and valid is not None:
                 if valid < combined.shape[1]:
                     combined = combined[:, :valid]
                     pos = pos[:, :valid]
@@ -506,7 +517,9 @@ class SingleStreamDiT(nn.Module):
         # Main blocks: bidirectional attention over [image (img_len, all valid) + text (padded)].
         # Image-first ordering keeps each sample's valid tokens a contiguous prefix, which the
         # shared varlen path requires.
-        attn_params = AttentionParams.create_attention_params_from_mask(self.attn_mode, self.split_attn, imglen, txtmask)
+        attn_params = AttentionParams.create_attention_params_from_mask(
+            self.attn_mode, self.split_attn, imglen, txtmask, seqlens_cpu=txt_seqlens
+        )
 
         freqs = self.posemb(pos)
         attn_probe.layout((0, imglen), imglen, combined.shape[1], fulllen)    # the padded tail isn't attended

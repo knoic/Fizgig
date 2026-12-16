@@ -1,6 +1,7 @@
 """Background kept (masked training; families/thinning.py, train.py --background_kept): the token picker, H3's
 token_keep forward, H3 Image's thinned loss (the ordinary masked loss when every token is kept) and the Training-tab
 row -> launch flag. CPU only, a tiny H3 model."""
+import os
 import sys
 from pathlib import Path
 
@@ -141,6 +142,11 @@ def test_small_pictures_round_finely_enough_to_thin():
     mw[0, 3:14, 4:10] = 1.0
     keep, _, n = thinning.thin_tokens(mw, 47, torch.Generator().manual_seed(0), 0.25)
     assert keep is not None and n < 238 and (n + 47) % thinning.ROUND_SMALL == 0
-    big = _mask()                                                   # 1600 tokens: the 64 step, as MOSS measured
+    big = _mask()                                                   # 1600 tokens: ROUND (128, still multiple of 64)
     keep, _, n = thinning.thin_tokens(big, 40, torch.Generator().manual_seed(0), 0.25)
-    assert (n + 40) % thinning.ROUND == 0
+    assert (n + 40) % thinning.ROUND == 0 and (n + 40) % 64 == 0
+    huge = _mask(62, 62, box=(20, 42, 20, 42))                       # 3844 tokens (1 MP): consolidates shapes on Windows
+    keep_h, _, nh = thinning.thin_tokens(huge, 70, torch.Generator().manual_seed(0), 0.5)
+    assert keep_h is not None and (nh + 70) % thinning.ROUND == 0 and (nh + 70) % 64 == 0
+    if os.name == "nt":
+        assert (nh + 70) % thinning.ROUND_LARGE == 0

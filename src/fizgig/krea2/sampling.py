@@ -27,7 +27,7 @@ def roundup(value, multiple, name):
     return aligned
 
 
-def gather_valid_text(txt, mask):
+def gather_valid_text(txt, mask, *, return_lens: bool = False):
     """Drop masked (invalid) text tokens so the valid ones form a contiguous prefix, then
     right-pad to the batch maximum.
 
@@ -38,9 +38,12 @@ def gather_valid_text(txt, mask):
     and padding is masked out, so only the set/order of valid tokens matters.
 
     txt: (B, seq, L, D), mask: (B, seq) bool -> (B, max_valid, L, D), (B, max_valid) bool.
+    When ``return_lens=True``, also returns ``tuple[int, ...]`` of per-sample valid lengths
+    so downstream attention setup avoids GPU->CPU ``.item()`` stream synchronizations.
     """
     valid = [txt[i][mask[i]] for i in range(txt.shape[0])]  # list of (n_i, L, D)
-    max_len = max(v.shape[0] for v in valid)
+    valid_lens = tuple(int(v.shape[0]) for v in valid)
+    max_len = max(valid_lens)
     # Round the padded length up to a multiple, so a dataset's captions produce a handful of
     # distinct sequence lengths instead of one per caption. Every shape-planning backend pays a
     # one-time cost per distinct length — ~0.55 s each on cuDNN, and FLAT in shape size, so a
@@ -70,6 +73,8 @@ def gather_valid_text(txt, mask):
     for i, v in enumerate(valid):
         out[i, : v.shape[0]] = v
         newmask[i, : v.shape[0]] = True
+    if return_lens:
+        return out, newmask, valid_lens
     return out, newmask
 
 

@@ -69,6 +69,7 @@ class AttentionParams:
     seqlens: Optional[torch.Tensor] = None
     cu_seqlens: Optional[torch.Tensor] = None
     max_seqlen: Optional[int] = None
+    seqlens_cpu: Optional[tuple[int, ...]] = None
 
     def __post_init__(self):
         # Every sequence the same length means attention can trim to it instead of attending over
@@ -84,9 +85,9 @@ class AttentionParams:
         self.uniform_seqlen = None
         self.uniform_exact = True     # False -> the trimmed window still contains padding
         self.split_seqlens = None
-        if self.attn_mode == "sageattn" and self.split_attn and self.seqlens is not None:
+        if self.attn_mode == "sageattn" and self.split_attn and (self.seqlens_cpu is not None or self.seqlens is not None):
             # Resolve GPU lengths once per forward, not for q/k/v in every block.
-            self.split_seqlens = self.seqlens.tolist()
+            self.split_seqlens = list(self.seqlens_cpu) if self.seqlens_cpu is not None else self.seqlens.tolist()
             if len(set(self.split_seqlens)) == 1:
                 self.uniform_seqlen = self.split_seqlens[0]
                 self.split_attn = False
@@ -94,12 +95,18 @@ class AttentionParams:
         # length is a plain number, so every new one recompiled every block - with DOP's alternating passes (no
         # gradients, the LoRA off, trigger-free captions) a run with many picture sizes kept rebuilding for minutes.
         # Padded to a multiple of 256, the lengths are a handful; the mask keeps the padding out of the attention.
-        if (self.seqlens is not None and self.attention_mask is not None and not self.split_attn
+        if ((self.seqlens_cpu is not None or self.seqlens is not None)
+                and self.attention_mask is not None and not self.split_attn
                 and (NATIVE_GQA or not COMPILED_BLOCKS)
                 and os.environ.get("FIZGIG_ATTN_TRIM", "1") != "0"
                 and self.attn_mode not in ("flash", "sageattn")):
-            if bool(torch.all(self.seqlens == self.seqlens[0])):
-                valid = int(self.seqlens[0])
+            if self.seqlens_cpu is not None:
+                is_uniform = len(self.seqlens_cpu) > 0 and all(s == self.seqlens_cpu[0] for s in self.seqlens_cpu)
+                valid = int(self.seqlens_cpu[0]) if is_uniform else None
+            else:
+                is_uniform = bool(torch.all(self.seqlens == self.seqlens[0]))
+                valid = int(self.seqlens[0]) if is_uniform else None
+            if is_uniform and valid is not None:
                 # Round the trim length UP to a multiple, so sequence lengths land in a handful
                 # of buckets instead of taking a distinct value per caption. Trimming to the
                 # exact valid length sounds optimal and is not: the length carries each caption's
@@ -129,19 +136,38 @@ class AttentionParams:
 
     @staticmethod
     def create_attention_params_from_mask(
-        attn_mode: Optional[str], split_attn: bool, img_len: Optional[int], attention_mask: Optional[torch.Tensor]
+        attn_mode: Optional[str],
+        split_attn: bool,
+        img_len: Optional[int],
+        attention_mask: Optional[torch.Tensor],
+        seqlens_cpu: Optional[Union[tuple[int, ...], list[int]]] = None,
     ) -> "AttentionParams":
         if attention_mask is None:
             # No attention mask provided: assume all tokens are valid
             return AttentionParams(attn_mode, split_attn, None, None, None, None, None)
         else:
             # Note: attention_mask is only for text tokens, not including image tokens
-            seqlens = attention_mask.sum(dim=1).to(torch.int32) + img_len  # [B]
-            max_seqlen = attention_mask.shape[1] + img_len
+            img_n = int(img_len or 0)
+            seqlens_total = tuple(int(s) + img_n for s in seqlens_cpu) if seqlens_cpu is not None else None
+            max_seqlen = attention_mask.shape[1] + img_n
+
+            # Fast path for torch SDPA with CPU-known valid lengths: skips GPU sum() + cu_seqlens
+            # construction + GPU->CPU .item() syncs when cu_seqlens is unused.
+            if attn_mode == "torch" and not split_attn and not _HIP and seqlens_total is not None:
+                if img_n > 0:
+                    attention_mask = torch.nn.functional.pad(attention_mask, (img_n, 0), value=1)
+                attention_mask = attention_mask[:, None, None, :].to(torch.bool)
+                return AttentionParams(
+                    attn_mode, split_attn, img_len, attention_mask, None, None, max_seqlen, seqlens_cpu=seqlens_total
+                )
+
+            seqlens = attention_mask.sum(dim=1).to(torch.int32) + img_n  # [B]
 
             if split_attn:
                 # cu_seqlens is not needed for split attention
-                return AttentionParams(attn_mode, split_attn, img_len, attention_mask, seqlens, None, max_seqlen)
+                return AttentionParams(
+                    attn_mode, split_attn, img_len, attention_mask, seqlens, None, max_seqlen, seqlens_cpu=seqlens_total
+                )
 
             # Convert attention mask to cumulative sequence lengths for flash attention
             batch_size = attention_mask.shape[0]
@@ -151,18 +177,20 @@ class AttentionParams:
                 cu_seqlens[2 * i + 2] = (i + 1) * max_seqlen  # end of all tokens for query
 
             # Expand attention mask to include image tokens
-            attention_mask = torch.nn.functional.pad(attention_mask, (img_len, 0), value=1)  # [B, img_len + L]
+            attention_mask = torch.nn.functional.pad(attention_mask, (img_n, 0), value=1)  # [B, img_len + L]
 
             # attention bias for xformers
             if attn_mode == "xformers":
-                seqlens_list = seqlens.cpu().tolist()
+                seqlens_list = list(seqlens_total) if seqlens_total is not None else seqlens.cpu().tolist()
                 attention_mask = xops.fmha.attn_bias.BlockDiagonalMask.from_seqlens(
                     seqlens_list, seqlens_list, device=attention_mask.device
                 )
             elif attn_mode == "torch":
                 attention_mask = attention_mask[:, None, None, :].to(torch.bool)  # [B, 1, 1, img_len + L]
 
-            return AttentionParams(attn_mode, split_attn, img_len, attention_mask, seqlens, cu_seqlens, max_seqlen)
+            return AttentionParams(
+                attn_mode, split_attn, img_len, attention_mask, seqlens, cu_seqlens, max_seqlen, seqlens_cpu=seqlens_total
+            )
 
 
 # Backend choice (cuDNN for inference, PyTorch's default while training) lives in

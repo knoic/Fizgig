@@ -9,10 +9,11 @@ A driver that offers it sets `background_kept` (a share 0-1, None = all) from th
 step's mask weights on the token grid, runs its model on the kept tokens and takes the loss over them with their own
 mask weights (the background's floor weight as it was). Measured first on MOSS-Image on an EVO-X2: all 0.80 s/step, a
 quarter of the background 0.61, likeness and lighting judged the same (Peter, 29 Nov 2026)."""
+import os
 import torch
 import torch.nn.functional as F
 
-RING, ROUND, ROUND_SMALL, SMALL = 2, 64, 16, 512
+RING, ROUND, ROUND_LARGE, LARGE, ROUND_SMALL, SMALL = 2, 128, 256, 2048, 16, 512
 
 
 def keep_share(value):
@@ -34,7 +35,12 @@ def thin_tokens(mw, text_len, generator, keep_frac, ring=RING, round_to=None, av
     h, wd = w.shape
     n = h * wd
     if round_to is None:
-        round_to = ROUND if n >= SMALL else ROUND_SMALL
+        if n < SMALL:
+            round_to = ROUND_SMALL
+        elif n >= LARGE and os.name == "nt" and ROUND >= 128:
+            round_to = max(ROUND, ROUND_LARGE)
+        else:
+            round_to = ROUND
     lo = float(w.min())
     if lo >= 0.999:                                       # all subject (or an all-white mask): nothing to thin
         return None, 1.0, n
